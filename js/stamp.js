@@ -72,15 +72,18 @@
   }
 
   // Where the glyph window's top-left goes, in image pixels.
+  // o.uncrop (>= 1) = long side of the uncropped photo / long side of W x H, so a crop keeps the stamp's size.
   function placement(W, H, adv, o) {
-    const s = (Math.max(W, H) / REF_W) * (o.size / 100);
+    const b = (Math.max(W, H) * (o.uncrop || 1)) / REF_W;   // camera scale
+    // never wider than the picture (big sizes on narrow portrait crops)
+    const s = Math.min(b * (o.size / 100), (W * 0.96) / adv);
     const inkW = adv * s, m = Math.round(Math.min(W, H) * 0.05);
     let x, y;   // pen start & window top
     switch (o.position) {
-      case 'br': x = W - m - inkW; y = H - m - INK_BOTTOM * s; break;
-      case 'bl': x = m; y = H - m - INK_BOTTOM * s; break;
-      case 'tr': x = W - m - inkW; y = m - INK_TOP * s; break;
-      case 'tl': x = m; y = m - INK_TOP * s; break;
+      case 'br': x = Math.max(0, W - m - inkW); y = H - m - INK_BOTTOM * s; break;
+      case 'bl': x = Math.min(m, W - inkW); y = H - m - INK_BOTTOM * s; break;
+      case 'tr': x = Math.max(0, W - m - inkW); y = m - INK_TOP * s; break;
+      case 'tl': x = Math.min(m, W - inkW); y = m - INK_TOP * s; break;
       case 'custom': {
         // (cx, cy) = centre of the ink as a fraction of the image, kept fully inside the picture
         const inkH = (INK_BOTTOM - INK_TOP) * s;
@@ -91,8 +94,7 @@
       default: {
         // exactly where this camera puts it at 100 %; a bigger stamp keeps the same baseline
         // and grows to the left when it would otherwise run past the camera's right margin
-        const b = Math.max(W, H) / REF_W;
-        x = Math.min(ORIGIN_X * b, W - CAM_RIGHT * b - inkW);
+        x = Math.max(0, Math.min(ORIGIN_X * b, W - CAM_RIGHT * b - inkW));
         y = H - (BOTTOM_GAP - INK_BOTTOM) * b - INK_BOTTOM * s;
       }
     }

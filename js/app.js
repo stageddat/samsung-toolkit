@@ -5,22 +5,26 @@
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => Array.from(document.querySelectorAll(s));
   const pad2 = (n) => String(n).padStart(2, '0');
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   // ---------------- state ----------------
-  const photos = [];                 // {id, file, name, info, date, dateSrc, thumbUrl, hasStamp, selected, w, h}
+  // photo: {id, file, name, info, date, dateSrc, thumbUrl, hasStamp, selected, w, h,
+  //         rotate, dateOverride (naive ms or null), stampPos ({cx, cy} or null)}
+  const photos = [];
   let current = null;
   let view = 'fit';
   let comparing = false;
   let cancelled = false;
-  let dirHandle = null;
 
-  const S = {
+  const defaults = () => ({
     date: { mode: 'keep', days: 0, hours: 0, minutes: 0, target: null, refId: null },
-    stamp: { action: 'keep', format: 'DMY', content: 'datetime', clock: '12', position: 'camera', size: 100, cx: 0.8, cy: 0.9, onRotate: 'frame' },
+    stamp: { action: 'keep', format: 'DMY', content: 'datetime', clock: '12', position: 'camera', size: 100,
+      cx: 0.8, cy: 0.9, onRotate: 'frame', dragOne: false },
     adjust: { ...Adjust.DEFAULTS },
     preset: 'none',
-    out: { size: 'orig', rotate: 0, quality: 92, name: 'same' },
-  };
+    out: { size: 'orig', crop: 'none', quality: 92, name: 'same' },
+  });
+  let S = defaults();
 
   // remember tool settings between visits (best effort only)
   const STORE_KEY = 'es70-toolkit-settings';
@@ -28,11 +32,12 @@
     const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
     if (saved) {
       Object.assign(S.stamp, saved.stamp || {});
-      Object.assign(S.out, saved.out || {}, { rotate: 0 });
+      Object.assign(S.out, saved.out || {});
+      delete S.out.rotate;   // older versions kept a global rotation
     }
   } catch (e) { /* storage unavailable */ }
   function persist() {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify({ stamp: S.stamp, out: { ...S.out, rotate: 0 } })); } catch (e) { /* ignore */ }
+    try { localStorage.setItem(STORE_KEY, JSON.stringify({ stamp: S.stamp, out: S.out })); } catch (e) { /* ignore */ }
   }
 
   // ---------------- date helpers ----------------
@@ -43,6 +48,7 @@
       (withSec ? ':' + pad2(d.getUTCSeconds()) : '');
   }
   function toLocalInput(t) {
+    if (t == null) return '';
     const d = new Date(t);
     return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
   }
@@ -66,27 +72,77 @@
     }
     return 0;
   }
-  const newDate = (p) => (p.date == null ? null : p.date + delta());
+  // a date set for one photo only wins over the shared setting
+  const newDate = (p) => (p.dateOverride != null ? p.dateOverride : p.date == null ? null : p.date + delta());
+
+  // ---------------- geometry ----------------
+  const CROPS = { none: 0, '3:2': 3 / 2, '16:9': 16 / 9, '1:1': 1 };
+  // centred crop on a w x h frame; the ratio is long side : short side, so it follows the photo's orientation
+  function cropRect(w, h) {
+    const a = CROPS[S.out.crop];
+    if (!a) return { x: 0, y: 0, w, h };
+    const L = Math.max(w, h), Sh = Math.min(w, h);
+    let nl = L, ns = Sh;
+    if (L / Sh > a) nl = Math.round(Sh * a); else ns = Math.round(L / a);
+    const cw = w >= h ? nl : ns, ch = w >= h ? ns : nl;
+    return { x: Math.round((w - cw) / 2), y: Math.round((h - ch) / 2), w: cw, h: ch };
+  }
+  const rotOf = (p) => (((p && p.rotate) || 0) % 360 + 360) % 360;
+  // rotation between the frame the new stamp is drawn on and the output picture
+  const stampRot = (p) => (S.stamp.onRotate === 'upright' ? 0 : rotOf(p));
+  // size of the unrotated frame for an output picture of W x H (and the other way round)
+  const frameDims = (W, H, rot) => (rot === 90 || rot === 270 ? [H, W] : [W, H]);
+  // rect {x,y,w,h} on an unrotated fw x fh frame -> same rect on the picture rotated by rot (clockwise)
+  function rotRect(r, fw, fh, rot) {
+    if (rot === 90) return { x: fh - (r.y + r.h), y: r.x, w: r.h, h: r.w };
+    if (rot === 180) return { x: fw - (r.x + r.w), y: fh - (r.y + r.h), w: r.w, h: r.h };
+    if (rot === 270) return { x: r.y, y: fw - (r.x + r.w), w: r.h, h: r.w };
+    return r;
+  }
+  // point as a fraction (a,b) of the rotated picture -> fraction (u,v) of the unrotated frame
+  function unrotFrac(a, b, rot) {
+    if (rot === 90) return [b, 1 - a];
+    if (rot === 180) return [1 - a, 1 - b];
+    if (rot === 270) return [1 - b, a];
+    return [a, b];
+  }
+  // output scale for the size setting, applied to the cropped picture
+  function outputScale(w, h) {
+    const L = S.out.size === 'orig' ? Infinity : +S.out.size;
+    const c = cropRect(w, h);
+    return Math.min(1, L / Math.max(c.w, c.h));
+  }
+  // stamp options for one photo: per-photo position, 'replace' always at the camera's spot
+  function stampOpts(p, w, h) {
+    const c = cropRect(w, h);
+    const o = { ...S.stamp, uncrop: Math.max(w, h) / Math.max(c.w, c.h) };
+    if (S.stamp.action === 'replace') { o.position = 'camera'; o.size = 100; }
+    else if (p.stampPos) { o.position = 'custom'; o.cx = p.stampPos.cx; o.cy = p.stampPos.cy; }
+    return o;
+  }
 
   // ---------------- loading ----------------
   let nextId = 1;
   async function addFiles(fileList) {
     const files = Array.from(fileList).filter((f) => /\.jpe?g$/i.test(f.name) || f.type === 'image/jpeg');
     if (!files.length) return;
-    const known = new Set(photos.map((p) => p.name + ':' + p.file.size));
+    const pathOf = (f) => f.webkitRelativePath || f.name;
+    const known = new Set(photos.map((p) => pathOf(p.file) + ':' + p.file.size));
     for (const file of files) {
-      if (known.has(file.name + ':' + file.size)) continue;
+      const key = pathOf(file) + ':' + file.size;
+      if (known.has(key)) continue;
+      known.add(key);
       const head = new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer());
       let info;
       try { info = Exif.read(head); } catch (e) { continue; }   // not a valid JPEG
       const p = { id: nextId++, file, name: file.name, info, selected: false, hasStamp: null,
-        date: info.date, dateSrc: info.date != null ? 'exif' : 'file' };
+        date: info.date, dateSrc: info.date != null ? 'exif' : 'file', rotate: 0, dateOverride: null, stampPos: null };
       if (p.date == null) p.date = Exif.naiveFromLocal(file.lastModified);
       const tb = Exif.thumbnailBlob(head, info);
       p.thumbUrl = tb ? URL.createObjectURL(tb) : null;
       photos.push(p);
     }
-    photos.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    photos.sort((a, b) => pathOf(a.file).localeCompare(pathOf(b.file), undefined, { numeric: true }));
     renderGrid();
     if (!current && photos.length) setCurrent(photos[0]);
     updateButtons();
@@ -112,10 +168,10 @@
             p.thumbUrl = c.toDataURL('image/jpeg', 0.8);
           }
           if (p.hasStamp === null) {
+            // only the stamp band is needed: decode just that strip into a small canvas
             const R = Stamp.stampRegion(bmp.width, bmp.height);
             const c = document.createElement('canvas');
             c.width = bmp.width; c.height = bmp.height;
-            // only the stamp band is needed; draw just that strip
             const ctx = c.getContext('2d', { willReadFrequently: true });
             ctx.drawImage(bmp, R.x0, R.y0, R.x1 - R.x0, R.y1 - R.y0, R.x0, R.y0, R.x1 - R.x0, R.y1 - R.y0);
             p.hasStamp = Stamp.detect(ctx.getImageData(0, 0, bmp.width, bmp.height));
@@ -141,7 +197,7 @@
       const t = document.createElement('div');
       t.className = 'tile';
       t.dataset.id = p.id;
-      t.innerHTML = `<img alt=""><span class="sel" title="Select"></span><div class="cap"><span class="n"></span><span class="d"></span></div>`;
+      t.innerHTML = '<img alt=""><span class="sel" title="Select"></span><div class="badges"></div><div class="cap"><span class="n"></span><span class="d"></span></div>';
       t.addEventListener('click', (e) => {
         if (e.target.classList.contains('sel') || e.ctrlKey || e.metaKey) { p.selected = !p.selected; updateTile(p); updateButtons(); }
         else if (e.shiftKey && current) {
@@ -161,13 +217,18 @@
     if (!t) return;
     const img = t.querySelector('img');
     if (p.thumbUrl && img.getAttribute('src') !== p.thumbUrl) img.src = p.thumbUrl;
+    img.className = rotOf(p) ? 'r' + rotOf(p) : '';
     t.classList.toggle('selected', p.selected);
     t.classList.toggle('current', p === current);
     t.querySelector('.n').textContent = p.name.replace(/\.jpe?g$/i, '');
     t.querySelector('.d').textContent = fmtDate(newDate(p)).slice(0, 10);
-    let b = t.querySelector('.badge');
-    if (p.hasStamp && !b) { b = document.createElement('span'); b.className = 'badge'; b.textContent = 'stamp'; t.appendChild(b); }
-    if (!p.hasStamp && b) b.remove();
+    const badges = [];
+    if (p.hasStamp) badges.push(['stamp', 'Has a camera date stamp']);
+    if (rotOf(p)) badges.push([rotOf(p) + '°', 'Rotated']);
+    if (p.dateOverride != null || p.stampPos) badges.push(['own', 'Has its own date or stamp position']);
+    const b = t.querySelector('.badges');
+    const html = badges.map(([txt, title]) => `<span class="badge" title="${title}">${txt}</span>`).join('');
+    if (b.innerHTML !== html) b.innerHTML = html;
   }
 
   function updateButtons() {
@@ -178,6 +239,7 @@
     $('#saveSel').disabled = !n;
     $('#saveOne').disabled = !current;
     for (const id of ['#selAll', '#selNone', '#clearAll']) $(id).disabled = !photos.length;
+    for (const id of ['#rotL', '#rotR', '#oneDate']) $(id).disabled = !current;
   }
 
   function setCurrent(p) {
@@ -185,11 +247,11 @@
     current = p;
     if (prev) updateTile(prev);
     if (p) updateTile(p);
-    if (S.date.mode === 'set') {
+    if (S.date.mode === 'set' && p) {
       // keep the offset that was set up, but show the value for the new photo
       $('#setDate').value = toLocalInput(newDate(p));
     }
-    bitmapCache = null;
+    syncPhotoUi();
     updateButtons();
     updateMeta();
     schedulePreview();
@@ -206,18 +268,17 @@
     return bmp;
   }
 
-  function outputScale(w, h) {
-    const L = S.out.size === 'orig' ? Infinity : +S.out.size;
-    return Math.min(1, L / Math.max(w, h));
+  function needsPixelsFor(p, w, h) {
+    return S.stamp.action !== 'keep' || !Adjust.isNeutral(S.adjust) || rotOf(p) !== 0 ||
+      S.out.crop !== 'none' || (S.out.size !== 'orig' && outputScale(w, h) < 1);
   }
+  const needsPixels = () => !!current && needsPixelsFor(current, current.w || 4000, current.h || 3000);
 
-  function needsPixels() {
-    return S.stamp.action !== 'keep' || !Adjust.isNeutral(S.adjust) || S.out.rotate !== 0 ||
-      (current && S.out.size !== 'orig' && current.w && outputScale(current.w, current.h) < 1);
-  }
-  function needsPixelsFor(p, bmpW, bmpH) {
-    return S.stamp.action !== 'keep' || !Adjust.isNeutral(S.adjust) || S.out.rotate !== 0 ||
-      (S.out.size !== 'orig' && outputScale(bmpW, bmpH) < 1);
+  // The slow part (decode, stamp removal, crop, adjustments) only depends on these settings,
+  // so the preview keeps its last result and redraws just the stamp while you drag it.
+  let baseCache = null;   // {key, canvas, removed}
+  function baseKey(p, w, h) {
+    return [p.id, w, h, S.stamp.action === 'replace' || S.stamp.action === 'remove', S.out.crop, JSON.stringify(S.adjust)].join('|');
   }
 
   // Render photo p with current settings. extraScale < 1 renders a smaller preview.
@@ -225,68 +286,74 @@
   function renderBitmap(p, bmp, extraScale, opts = {}) {
     const k = outputScale(bmp.width, bmp.height) * extraScale;
     const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
-    let c = document.createElement('canvas');
-    c.width = w; c.height = h;
-    let ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bmp, 0, 0, w, h);
-    if (opts.original) return { canvas: c, removed: false };
+    const rot = rotOf(p);
+    const newCanvas = (cw, ch) => { const c = document.createElement('canvas'); c.width = cw; c.height = ch; return c; };
 
-    let removed = false;
-    // 1) take out the old stamp (in camera orientation, where its position is known)
-    if (S.stamp.action === 'replace' || S.stamp.action === 'remove') {
-      const img = ctx.getImageData(0, 0, w, h);
-      removed = Stamp.remove(img);
-      if (removed) ctx.putImageData(img, 0, 0);
+    let base, removed = false;
+    const key = baseKey(p, w, h);
+    if (opts.cache && !opts.original && baseCache && baseCache.key === key) {
+      ({ canvas: base, removed } = baseCache);
+    } else {
+      // 1) decode at output size, full camera frame (the old stamp's position is known there)
+      let c = newCanvas(w, h);
+      let ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bmp, 0, 0, w, h);
+      if (opts.original) return { canvas: rotateCanvas(c, rot), removed: false };
+      // 2) take out the old stamp
+      if (S.stamp.action === 'replace' || S.stamp.action === 'remove') {
+        const img = ctx.getImageData(0, 0, w, h);
+        removed = Stamp.remove(img);
+        if (removed) ctx.putImageData(img, 0, 0);
+      }
+      // 3) crop (centred)
+      const cr = cropRect(w, h);
+      if (cr.w !== w || cr.h !== h) {
+        const cc = newCanvas(cr.w, cr.h);
+        const cctx = cc.getContext('2d', { willReadFrequently: true });
+        cctx.drawImage(c, cr.x, cr.y, cr.w, cr.h, 0, 0, cr.w, cr.h);
+        c = cc; ctx = cctx;
+      }
+      // 4) adjustments
+      if (!Adjust.isNeutral(S.adjust)) {
+        const img = ctx.getImageData(0, 0, c.width, c.height);
+        Adjust.apply(img, S.adjust);
+        ctx.putImageData(img, 0, 0);
+      }
+      base = c;
+      if (opts.cache) baseCache = { key, canvas: base, removed };
     }
-    // 2) adjustments (per pixel, so doing them before the rotation gives the same result)
-    if (!Adjust.isNeutral(S.adjust)) {
-      const img = ctx.getImageData(0, 0, w, h);
-      Adjust.apply(img, S.adjust);
-      ctx.putImageData(img, 0, 0);
-    }
-    // 3) new stamp, either on the camera frame (it turns with the photo, like the camera's own)...
+
+    // 5) new stamp, on the camera frame (turns with the photo, like the camera's own) or upright after rotating
     const d = newDate(p);
     const stampIt = (S.stamp.action === 'add' || (S.stamp.action === 'replace' && removed)) && d != null;
-    const rot = ((S.out.rotate % 360) + 360) % 360;
     const upright = rot && S.stamp.onRotate === 'upright';
-    if (stampIt && !upright) Stamp.draw(ctx, w, h, d, S.stamp);
-    // 4) rotate
-    if (rot) {
-      const r = document.createElement('canvas');
-      r.width = rot === 180 ? w : h; r.height = rot === 180 ? h : w;
-      const rc = r.getContext('2d', { willReadFrequently: true });
-      rc.translate(r.width / 2, r.height / 2);
-      rc.rotate((rot * Math.PI) / 180);
-      rc.drawImage(c, -w / 2, -h / 2);
-      c = r; ctx = rc;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const so = stampOpts(p, w, h);
+    let c = base;
+    if (stampIt && !upright) {
+      if (opts.cache) { c = newCanvas(base.width, base.height); c.getContext('2d').drawImage(base, 0, 0); }   // keep the cached base clean
+      Stamp.draw(c.getContext('2d'), c.width, c.height, d, so);
     }
-    // ...or upright along the bottom of the rotated picture
-    if (stampIt && upright) Stamp.draw(ctx, c.width, c.height, d, S.stamp);
+    // 6) rotate
+    c = rotateCanvas(c, rot);
+    if (stampIt && upright) Stamp.draw(c.getContext('2d'), c.width, c.height, d, so);
+    // never hand out the cached canvas itself
+    if (c === base && opts.cache) { const cc = newCanvas(c.width, c.height); cc.getContext('2d').drawImage(c, 0, 0); c = cc; }
     return { canvas: c, removed };
   }
 
-  // ---------------- rotation geometry ----------------
-  const outRot = () => ((S.out.rotate % 360) + 360) % 360;
-  // rotation between the frame the new stamp is drawn on and the output picture
-  const stampRot = () => (S.stamp.onRotate === 'upright' ? 0 : outRot());
-  // rect {x,y,w,h} on an unrotated fw x fh frame -> same rect on the picture rotated by rot (clockwise)
-  function rotRect(r, fw, fh, rot) {
-    if (rot === 90) return { x: fh - (r.y + r.h), y: r.x, w: r.h, h: r.w };
-    if (rot === 180) return { x: fw - (r.x + r.w), y: fh - (r.y + r.h), w: r.w, h: r.h };
-    if (rot === 270) return { x: r.y, y: fw - (r.x + r.w), w: r.h, h: r.w };
+  function rotateCanvas(c, rot) {
+    if (!rot) return c;
+    const w = c.width, h = c.height;
+    const r = document.createElement('canvas');
+    r.width = rot === 180 ? w : h; r.height = rot === 180 ? h : w;
+    const rc = r.getContext('2d', { willReadFrequently: true });
+    rc.translate(r.width / 2, r.height / 2);
+    rc.rotate((rot * Math.PI) / 180);
+    rc.drawImage(c, -w / 2, -h / 2);
+    rc.setTransform(1, 0, 0, 1, 0, 0);
     return r;
   }
-  // point as a fraction (a,b) of the rotated picture -> fraction (u,v) of the unrotated frame
-  function unrotFrac(a, b, rot) {
-    if (rot === 90) return [b, 1 - a];
-    if (rot === 180) return [1 - a, 1 - b];
-    if (rot === 270) return [1 - b, a];
-    return [a, b];
-  }
-  // size of the unrotated frame for an output picture of W x H
-  const frameDims = (W, H, rot) => (rot === 90 || rot === 270 ? [H, W] : [W, H]);
 
   // ---------------- preview ----------------
   let previewTimer = null, previewToken = 0;
@@ -308,21 +375,26 @@
       if (token !== previewToken) return;
       const stage = $('#stage').getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
+      const rot = rotOf(p);
       let out;
       if (view === 'stamp') {
         // full resolution, then show the stamp area as large as fits (never above 1:1)
-        const full = renderBitmap(p, bmp, 1, { original: comparing }).canvas;
+        const full = renderBitmap(p, bmp, 1, { original: comparing, cache: true }).canvas;
         const W = full.width, H = full.height;
-        // the old stamp lives on the camera frame; map it onto the (maybe rotated) output
-        const [fw, fh] = frameDims(W, H, outRot());
-        const R = Stamp.stampRegion(fw, fh), m = Math.round(60 * R.s);
-        let box = rotRect({ x: R.x0 - m, y: R.y0 - m, w: R.x1 - R.x0 + 2 * m, h: R.y1 - R.y0 + 2 * m }, fw, fh, outRot());
+        const k0 = outputScale(bmp.width, bmp.height);
+        const w0 = Math.round(bmp.width * k0), h0 = Math.round(bmp.height * k0);   // uncropped frame
+        const cr = comparing ? { x: 0, y: 0, w: w0, h: h0 } : cropRect(w0, h0);
         const d = newDate(p);
-        if (S.stamp.action === 'add' && d != null) {
+        let box;
+        if (!comparing && (S.stamp.action === 'add' || (S.stamp.action === 'replace' && p.hasStamp)) && d != null) {
           // frame the new stamp wherever it was drawn, at any size
-          const sr = stampRot(), [bw, bh] = frameDims(W, H, sr);
-          const b = Stamp.bounds(bw, bh, d, S.stamp), mb = Math.round(60 * b.s);
+          const sr = stampRot(p), [bw, bh] = frameDims(W, H, sr);
+          const b = Stamp.bounds(bw, bh, d, stampOpts(p, w0, h0)), mb = Math.round(60 * b.s);
           box = rotRect({ x: b.x - mb, y: b.y - mb, w: b.w + 2 * mb, h: b.h + 2 * mb }, bw, bh, sr);
+        } else {
+          // the old stamp lives on the uncropped camera frame
+          const R = Stamp.stampRegion(w0, h0), m = Math.round(60 * R.s);
+          box = rotRect({ x: R.x0 - m - cr.x, y: R.y0 - m - cr.y, w: R.x1 - R.x0 + 2 * m, h: R.y1 - R.y0 + 2 * m }, cr.w, cr.h, rot);
         }
         let x = Math.round(box.x), y = Math.round(box.y), cw = Math.round(box.w), ch = Math.round(box.h);
         cw = Math.min(W, cw); ch = Math.min(H, ch);
@@ -336,10 +408,13 @@
         canvas.style.width = out.width / dpr + 'px';
         canvas.style.height = out.height / dpr + 'px';
       } else {
-        const [ow, oh] = frameDims(bmp.width, bmp.height, outRot());   // output is rotated
-        const fit = Math.min((stage.width - 28) * dpr / ow, (stage.height - 28) * dpr / oh, 1);
+        // fit = scale from the full-size photo to the screen; output is cropped and rotated
+        const ks = outputScale(bmp.width, bmp.height);
+        const c = comparing ? { w: bmp.width, h: bmp.height } : cropRect(bmp.width, bmp.height);
+        const [ow, oh] = frameDims(c.w * ks, c.h * ks, rot);
+        const fit = Math.min((stage.width - 28) * dpr / ow, (stage.height - 28) * dpr / oh, 1) * ks;
         const k = Math.min(1, fit / outputScale(bmp.width, bmp.height));
-        out = renderBitmap(p, bmp, k, { original: comparing }).canvas;
+        out = renderBitmap(p, bmp, k, { original: comparing, cache: true }).canvas;
         canvas.style.width = ''; canvas.style.height = '';
       }
       if (token !== previewToken) return;
@@ -358,7 +433,7 @@
     if (!p) { $('#meta').textContent = ''; return; }
     const d0 = p.date, d1 = newDate(p);
     const src = p.dateSrc === 'exif' ? '' : ' <span title="No EXIF date: using the file date">(file date)</span>';
-    let html = `<b>${p.name}</b>${p.w ? ` · ${p.w}×${p.h}` : ''} · ${fmtDate(d0, true)}${src}`;
+    let html = `<b>${esc(p.name)}</b>${p.w ? ` · ${p.w}×${p.h}` : ''} · ${fmtDate(d0, true)}${src}`;
     if (d1 !== d0) html += ` → <span class="new">${fmtDate(d1, true)}</span>`;
     $('#meta').innerHTML = html;
     // contextual hints
@@ -375,14 +450,24 @@
     } else {
       st.textContent = 'Uses the camera’s own digits, taken from real ES70 photos. Removing a stamp rebuilds the background from its surroundings: it looks best on plain areas.';
     }
-    const oh = $('#outHint');
-    oh.textContent = !needsPixels() && S.date.mode !== 'keep'
+    const dateOnly = S.date.mode !== 'keep' || photos.some((x) => x.dateOverride != null);
+    $('#outHint').textContent = !needsPixels() && dateOnly
       ? 'Only the date changes: photos are saved losslessly (image data untouched).'
       : needsPixels() ? 'Photos are re-encoded as JPEG. EXIF data (with the new date) is kept.' : '';
     if (S.date.mode === 'set') {
       const ref = photos.find((x) => x.id === S.date.refId);
       $('#setHint').textContent = ref ? `Offset ${fmtDelta(delta())} (from ${ref.name}), applied to all selected photos.` : '';
     }
+  }
+
+  // controls that show the current photo's own settings
+  function syncPhotoUi() {
+    const p = current;
+    $('#rotOut').textContent = rotOf(p) + '°';
+    $('#oneDate').value = p ? toLocalInput(newDate(p)) : '';
+    $('#oneClear').hidden = !(p && p.dateOverride != null);
+    $('#posClear').hidden = !(p && p.stampPos);
+    $('#stRotWrap').hidden = !photos.some((x) => rotOf(x));   // only matters once a photo is rotated
   }
 
   // ---------------- export ----------------
@@ -399,7 +484,7 @@
     const bytes = new Uint8Array(await p.file.arrayBuffer());
     const info = Exif.read(bytes);
     const d = newDate(p);
-    const dateChanged = d !== p.date || (info.date == null && S.date.mode !== 'keep');
+    const dateChanged = d !== p.date || (info.date == null && (S.date.mode !== 'keep' || p.dateOverride != null));
     const bmp = await createImageBitmap(p.file);
     try {
       if (!needsPixelsFor(p, bmp.width, bmp.height)) {
@@ -407,23 +492,25 @@
       }
       const { canvas } = renderBitmap(p, bmp, 1);
       const jpeg = await canvasBytes(canvas, S.out.quality / 100);
-      // fresh 160x120-ish EXIF thumbnail so viewers don't show the old picture
-      const t = document.createElement('canvas');
-      const k = 160 / Math.max(canvas.width, canvas.height);
-      t.width = Math.round(canvas.width * k); t.height = Math.round(canvas.height * k);
-      t.getContext('2d').drawImage(canvas, 0, 0, t.width, t.height);
-      const thumb = await canvasBytes(t, 0.85);
-      // 640x480 playback preview, so the camera can browse the edited photo quickly
-      let screennail = null;
-      if (info.mpf) {
-        const sc = document.createElement('canvas');
-        const ks = 640 / Math.max(canvas.width, canvas.height);
-        sc.width = Math.round(canvas.width * ks); sc.height = Math.round(canvas.height * ks);
-        const sctx = sc.getContext('2d');
-        sctx.imageSmoothingQuality = 'high';
-        sctx.drawImage(canvas, 0, 0, sc.width, sc.height);
-        screennail = await canvasBytes(sc, 0.9);
+      const scaled = (L, q) => {
+        const c = document.createElement('canvas');
+        const k = L / Math.max(canvas.width, canvas.height);
+        c.width = Math.round(canvas.width * k); c.height = Math.round(canvas.height * k);
+        const ctx = c.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(canvas, 0, 0, c.width, c.height);
+        return canvasBytes(c, q);
+      };
+      // fresh 160x120-ish EXIF thumbnail so viewers don't show the old picture; it must fit in the 64 KB EXIF block
+      let thumb = null;
+      const room = Exif.thumbRoom(info);
+      for (const q of [0.85, 0.7, 0.5, 0.3]) {
+        if (!room) break;
+        const t = await scaled(160, q);
+        if (t.length <= room) { thumb = t; break; }
       }
+      // 640x480 playback preview, so the camera can browse the edited photo quickly
+      const screennail = info.mpf ? await scaled(640, 0.9) : null;
       const data = Exif.transplant(jpeg, bytes, info, {
         date: dateChanged || info.date == null ? d : null, width: canvas.width, height: canvas.height, resetOrientation: true, thumb, screennail,
       });
@@ -463,15 +550,36 @@
     }
   }
 
+  // ZIPs are built in memory, so big batches are split into parts to keep the tab from running out of it
+  const ZIP_PART_BYTES = 400 * 1024 * 1024;
+
   async function saveSelected() {
     const list = photos.filter((p) => p.selected);
     if (!list.length) return;
     cancelled = false;
     const toDir = $('#useDir').checked && window.showDirectoryPicker;
+    let dirHandle = null;
     if (toDir) {
       try { dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' }); } catch (e) { return; }
     }
-    const zip = toDir ? null : new JSZip();
+    // photos from different folders can share a name (100PHOTO/SAM_0001.JPG, 101PHOTO/SAM_0001.JPG)
+    const used = new Set();
+    const uniqueName = (n) => {
+      let name = n, i = 2;
+      while (used.has(name.toLowerCase())) name = n.replace(/(\.[^.]+)$/, `_${i++}$1`);
+      used.add(name.toLowerCase());
+      return name;
+    };
+    const stamp = new Date().toISOString().slice(0, 10);
+    let zip = toDir ? null : new JSZip(), zipBytes = 0, part = 0;
+    const flush = async (last) => {
+      if (!zip || !zipBytes) return;
+      part++;
+      progress(true, `Packing ZIP${part > 1 || !last ? ` (part ${part})` : ''}…`, null);
+      const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
+      download(blob, part > 1 || !last ? `es70-photos-${stamp}-part${part}.zip` : `es70-photos-${stamp}.zip`);
+      zip = new JSZip(); zipBytes = 0;
+    };
     const failed = [];
     let done = 0;
     for (const p of list) {
@@ -479,29 +587,100 @@
       progress(true, `Processing ${p.name} (${done + 1}/${list.length})…`, done / list.length);
       try {
         const r = await processForExport(p);
+        const name = uniqueName(outName(p));
         if (toDir) {
-          const fh = await dirHandle.getFileHandle(outName(p), { create: true });
+          const fh = await dirHandle.getFileHandle(name, { create: true });
           const w = await fh.createWritable();
           await w.write(r.data);
           await w.close();
         } else {
-          zip.file(outName(p), r.data, { date: r.date != null ? zipDate(r.date) : new Date(), binary: true });
+          if (zipBytes && zipBytes + r.data.length > ZIP_PART_BYTES) await flush(false);
+          zip.file(name, r.data, { date: r.date != null ? zipDate(r.date) : new Date(), binary: true });
+          zipBytes += r.data.length;
         }
       } catch (e) {
         failed.push(p.name);
       }
       done++;
     }
-    if (!toDir && !cancelled && done) {
-      progress(true, 'Packing ZIP…', 1);
-      const blob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-      download(blob, `es70-photos-${new Date().toISOString().slice(0, 10)}.zip`);
-    }
+    if (!toDir && !cancelled) { progress(true, null, 1); await flush(part === 0); }
     progress(false);
     if (failed.length) alert(`These photos could not be processed:\n${failed.join('\n')}`);
   }
 
+  // ---------------- drag the new stamp on the whole-photo view ----------------
+  const canDragStamp = () => S.stamp.action === 'add' && view === 'fit' && !comparing && current && newDate(current) != null;
+
+  // pointer position in pixels of the frame the stamp is drawn on (the camera frame when it turns with the photo)
+  function canvasPoint(e) {
+    const c = $('#preview'), r = c.getBoundingClientRect(), sr = stampRot(current);
+    const [u, v] = unrotFrac((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, sr);
+    const [W, H] = frameDims(c.width, c.height, sr);
+    return { x: u * W, y: v * H, W, H };
+  }
+  function stampBox(W, H) {
+    const p = current;
+    const b = Stamp.bounds(W, H, newDate(p), stampOpts(p, p.w || 4000, p.h || 3000)), m = Math.max(6, 20 * b.s);
+    return { x0: b.x - m, y0: b.y - m, x1: b.x + b.w + m, y1: b.y + b.h + m, cx: b.x + b.w / 2, cy: b.y + b.h / 2 };
+  }
+  function overStamp(e) {
+    if (!canDragStamp()) return null;
+    const p = canvasPoint(e), b = stampBox(p.W, p.H);
+    return p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1 ? { p, b } : null;
+  }
+  function syncStampCursor(e) {
+    $('#preview').style.cursor = drag ? 'grabbing' : e && overStamp(e) ? 'grab' : '';
+  }
+  function setStampPos(cx, cy) {
+    if (S.stamp.dragOne) current.stampPos = { cx, cy };
+    else { S.stamp.cx = cx; S.stamp.cy = cy; current.stampPos = null; }
+  }
+
+  let drag = null;   // {dx, dy}: grab point relative to the stamp centre, in fractions
+  function bindStampDrag() {
+    const c = $('#preview');
+    c.addEventListener('pointerdown', (e) => {
+      const hit = overStamp(e);
+      if (!hit) return;
+      e.preventDefault();
+      c.setPointerCapture(e.pointerId);
+      const { p, b } = hit;
+      drag = { dx: (p.x - b.cx) / p.W, dy: (p.y - b.cy) / p.H };
+      // start from wherever the stamp is now (camera spot or a corner)
+      setStampPos(b.cx / p.W, b.cy / p.H);
+      if (!S.stamp.dragOne && S.stamp.position !== 'custom') { S.stamp.position = 'custom'; syncStampUi(); }
+      syncStampCursor(e);
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!drag) { syncStampCursor(e); return; }
+      const p = canvasPoint(e);
+      setStampPos(Math.min(1, Math.max(0, p.x / p.W - drag.dx)), Math.min(1, Math.max(0, p.y / p.H - drag.dy)));
+      schedulePreview(0);   // cheap: the cached base is reused, only the stamp is redrawn
+    });
+    const end = (e) => {
+      if (!drag) return;
+      drag = null;
+      syncStampCursor(e);
+      updateTile(current);
+      syncPhotoUi();
+      changed();
+    };
+    c.addEventListener('pointerup', end);
+    c.addEventListener('pointercancel', end);
+  }
+
   // ---------------- controls ----------------
+  // rotate the current photo, or every selected photo when the current one is part of the selection
+  function rotate(by) {
+    if (!current) return;
+    const targets = current.selected ? photos.filter((p) => p.selected) : [current];
+    for (const p of targets) { p.rotate = (rotOf(p) + by + 360) % 360; updateTile(p); }
+    syncPhotoUi();
+    changed();
+  }
+
+  const stMap = { '#stAction': 'action', '#stFormat': 'format', '#stContent': 'content', '#stClock': 'clock', '#stPos': 'position', '#stRot': 'onRotate' };
+
   function bindControls() {
     // date
     $$('input[name=dateMode]').forEach((r) => r.addEventListener('change', () => {
@@ -525,16 +704,29 @@
       S.date.target = t;
       changed();
     });
+    $('#oneDate').addEventListener('change', (e) => {
+      const t = fromLocalInput(e.target.value);
+      if (t == null || !current) return;
+      current.dateOverride = t;
+      updateTile(current); syncPhotoUi(); changed();
+    });
+    $('#oneClear').addEventListener('click', () => {
+      if (!current) return;
+      current.dateOverride = null;
+      updateTile(current); syncPhotoUi(); changed();
+    });
 
     // stamp
-    const stMap = { '#stAction': 'action', '#stFormat': 'format', '#stContent': 'content', '#stClock': 'clock', '#stPos': 'position', '#stRot': 'onRotate' };
     for (const [id, key] of Object.entries(stMap)) {
-      $(id).value = S.stamp[key];
       $(id).addEventListener('change', (e) => { S.stamp[key] = e.target.value; syncStampUi(); changed(); });
     }
-    $('#stSize').value = S.stamp.size;
     $('#stSize').addEventListener('input', (e) => { S.stamp.size = +e.target.value; syncStampUi(); changed(); });
-    syncStampUi();
+    $('#dragOne').addEventListener('change', (e) => { S.stamp.dragOne = e.target.checked; persist(); });
+    $('#posClear').addEventListener('click', () => {
+      if (!current) return;
+      current.stampPos = null;
+      updateTile(current); syncPhotoUi(); changed();
+    });
 
     // adjustments
     const chips = $('#presets');
@@ -552,18 +744,16 @@
       changed();
     }));
     $('#adjReset').addEventListener('click', () => applyPreset('none'));
-    syncAdjustUi();
 
     // output
-    $('#outSize').value = S.out.size;
     $('#outSize').addEventListener('change', (e) => { S.out.size = e.target.value; changed(); });
-    $('#outQ').value = S.out.quality; $('#qOut').textContent = S.out.quality;
+    $('#outCrop').addEventListener('change', (e) => { S.out.crop = e.target.value; changed(); });
     $('#outQ').addEventListener('input', (e) => { S.out.quality = +e.target.value; $('#qOut').textContent = S.out.quality; persist(); });
-    $('#outName').value = S.out.name;
     $('#outName').addEventListener('change', (e) => { S.out.name = e.target.value; persist(); });
-    $('#rotL').addEventListener('click', () => { S.out.rotate = (S.out.rotate + 270) % 360; $('#rotOut').textContent = S.out.rotate + '°'; syncStampUi(); changed(); });
-    $('#rotR').addEventListener('click', () => { S.out.rotate = (S.out.rotate + 90) % 360; $('#rotOut').textContent = S.out.rotate + '°'; syncStampUi(); changed(); });
+    $('#rotL').addEventListener('click', () => rotate(-90));
+    $('#rotR').addEventListener('click', () => rotate(90));
     if (window.showDirectoryPicker) $('#dirWrap').hidden = false;
+    $('#resetAll').addEventListener('click', resetAll);
 
     // library
     $('#pickFiles').addEventListener('change', (e) => { addFiles(e.target.files); e.target.value = ''; });
@@ -572,8 +762,8 @@
     $('#selNone').addEventListener('click', () => { photos.forEach((p) => { p.selected = false; updateTile(p); }); updateButtons(); });
     $('#clearAll').addEventListener('click', () => {
       photos.forEach((p) => p.thumbUrl && p.thumbUrl.startsWith('blob:') && URL.revokeObjectURL(p.thumbUrl));
-      photos.length = 0; current = null; bitmapCache = null;
-      renderGrid(); updateButtons(); updateMeta(); drawPreview();
+      photos.length = 0; current = null; bitmapCache = null; baseCache = null;
+      renderGrid(); syncPhotoUi(); updateButtons(); updateMeta(); drawPreview();
     });
 
     // drag & drop (files and folders)
@@ -596,21 +786,22 @@
       syncStampCursor();
       schedulePreview(0);
     }));
+    bindStampDrag();
     const cmp = $('#compare');
     const startCmp = () => { if (!comparing) { comparing = true; schedulePreview(0); } };
     const endCmp = () => { if (comparing) { comparing = false; schedulePreview(0); } };
-    bindStampDrag();
     cmp.addEventListener('pointerdown', startCmp);
     cmp.addEventListener('pointerup', endCmp);
     cmp.addEventListener('pointerleave', endCmp);
     document.addEventListener('keydown', (e) => {
-      if (e.target.closest('input, select, textarea')) return;
+      if ((e.target.closest && e.target.closest('input, select, textarea')) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'c' || e.key === 'C') startCmp();
       if (!current) return;
       const i = photos.indexOf(current);
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); if (photos[i + 1]) setCurrent(photos[i + 1]); }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); if (photos[i - 1]) setCurrent(photos[i - 1]); }
       if (e.key === ' ') { e.preventDefault(); current.selected = !current.selected; updateTile(current); updateButtons(); }
+      if (e.key === 'r' || e.key === 'R') { e.preventDefault(); rotate(e.shiftKey ? -90 : 90); }
     });
     document.addEventListener('keyup', (e) => { if (e.key === 'c' || e.key === 'C') endCmp(); });
     window.addEventListener('resize', () => schedulePreview(200));
@@ -639,76 +830,20 @@
     return out;
   }
 
-  // ---------------- drag the new stamp on the whole-photo view ----------------
-  const canDragStamp = () => S.stamp.action === 'add' && view === 'fit' && !comparing && current && newDate(current) != null;
-
-  // pointer position in pixels of the frame the stamp is drawn on (the camera frame when it turns with the photo)
-  function canvasPoint(e) {
-    const c = $('#preview'), r = c.getBoundingClientRect(), sr = stampRot();
-    const [u, v] = unrotFrac((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, sr);
-    const [W, H] = frameDims(c.width, c.height, sr);
-    return { x: u * W, y: v * H, W, H };
-  }
-  function stampBox(W, H) {
-    const b = Stamp.bounds(W, H, newDate(current), S.stamp), m = Math.max(6, 20 * b.s);
-    return { x0: b.x - m, y0: b.y - m, x1: b.x + b.w + m, y1: b.y + b.h + m, cx: b.x + b.w / 2, cy: b.y + b.h / 2 };
-  }
-  function overStamp(e) {
-    if (!canDragStamp()) return null;
-    const p = canvasPoint(e), b = stampBox(p.W, p.H);
-    return p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1 ? { p, b } : null;
-  }
-  function syncStampCursor(e) {
-    const c = $('#preview');
-    c.style.cursor = drag ? 'grabbing' : e && overStamp(e) ? 'grab' : '';
-  }
-
-  let drag = null;   // {dx, dy}: grab point relative to the stamp centre, in fractions
-  function bindStampDrag() {
-    const c = $('#preview');
-    c.addEventListener('pointerdown', (e) => {
-      const hit = overStamp(e);
-      if (!hit) return;
-      e.preventDefault();
-      c.setPointerCapture(e.pointerId);
-      const { p, b } = hit;
-      drag = { dx: (p.x - b.cx) / p.W, dy: (p.y - b.cy) / p.H };
-      // start from wherever the stamp is now (camera spot or a corner)
-      S.stamp.cx = b.cx / p.W; S.stamp.cy = b.cy / p.H;
-      if (S.stamp.position !== 'custom') { S.stamp.position = 'custom'; syncStampUi(); }
-      syncStampCursor(e);
-    });
-    c.addEventListener('pointermove', (e) => {
-      if (!drag) { syncStampCursor(e); return; }
-      const p = canvasPoint(e);
-      S.stamp.cx = Math.min(1, Math.max(0, p.x / p.W - drag.dx));
-      S.stamp.cy = Math.min(1, Math.max(0, p.y / p.H - drag.dy));
-      schedulePreview(16);
-    });
-    const end = (e) => {
-      if (!drag) return;
-      drag = null;
-      syncStampCursor(e);
-      changed();
-    };
-    c.addEventListener('pointerup', end);
-    c.addEventListener('pointercancel', end);
-  }
-
   function syncStampUi() {
     const a = S.stamp.action;
     const drawing = a === 'add' || a === 'replace';
     $('#stOpts').hidden = !drawing;
     $('#stClock').disabled = S.stamp.content === 'date';
     $('#stPos').disabled = a === 'replace';
+    $('#stSize').disabled = a === 'replace';   // 'replace' always redraws the camera's own stamp
+    $('#dragWrap').hidden = a !== 'add';
+    for (const [id, key] of Object.entries(stMap)) $(id).value = S.stamp[key];
     if (a === 'replace') $('#stPos').value = 'camera';
-    else $('#stPos').value = S.stamp.position;
-    $('#stSizeOut').textContent = S.stamp.size + '%';
-    $('#stRotWrap').hidden = !outRot();   // only matters once the photo is rotated
+    $('#stSize').value = a === 'replace' ? 100 : S.stamp.size;
+    $('#stSizeOut').textContent = (a === 'replace' ? 100 : S.stamp.size) + '%';
+    $('#dragOne').checked = !!S.stamp.dragOne;
   }
-  // 'replace' always redraws where the camera had it
-  const origDraw = Stamp.draw;
-  Stamp.draw = (ctx, W, H, t, o) => origDraw(ctx, W, H, t, S.stamp.action === 'replace' ? { ...o, position: 'camera', size: 100 } : o);
 
   function applyPreset(key) {
     S.preset = key;
@@ -732,6 +867,30 @@
     $$('.chip').forEach((c) => c.classList.toggle('on', c.dataset.preset === S.preset));
   }
 
+  // every control from S (start-up and reset)
+  function syncAllUi() {
+    $$('input[name=dateMode]').forEach((r) => { r.checked = r.value === S.date.mode; });
+    $('#shiftBox').hidden = S.date.mode !== 'shift';
+    $('#setBox').hidden = S.date.mode !== 'set';
+    $('#shDays').value = S.date.days; $('#shHours').value = S.date.hours; $('#shMin').value = S.date.minutes;
+    $('#outSize').value = S.out.size;
+    $('#outCrop').value = S.out.crop;
+    $('#outQ').value = S.out.quality; $('#qOut').textContent = S.out.quality;
+    $('#outName').value = S.out.name;
+    syncStampUi();
+    syncAdjustUi();
+    syncPhotoUi();
+  }
+
+  function resetAll() {
+    S = defaults();
+    try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ }
+    for (const p of photos) { p.rotate = 0; p.dateOverride = null; p.stampPos = null; }
+    baseCache = null;
+    syncAllUi();
+    changed();
+  }
+
   function changed() {
     persist();
     photos.forEach(updateTile);
@@ -740,9 +899,10 @@
   }
 
   bindControls();
+  syncAllUi();
   updateButtons();
   drawPreview();
 
   // exposed for automated tests
-  window.__es70 = { photos, S, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed };
+  window.__es70 = { photos, get S() { return S; }, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed, rotate, resetAll };
 })();

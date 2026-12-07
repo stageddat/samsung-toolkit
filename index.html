@@ -67,6 +67,11 @@
           <p class="hint" id="setHint"></p>
         </div>
         <p class="hint">The same offset is applied to every selected photo. Fixing only the date is lossless: the image itself is not re-saved.</p>
+        <div class="field">
+          <label>Only this photo
+            <span class="inline"><input type="datetime-local" id="oneDate" step="1"><button class="btn ghost small" id="oneClear" title="Go back to the shared date setting" hidden>Clear</button></span>
+          </label>
+        </div>
       </details>
 
       <details open>
@@ -128,6 +133,10 @@
               </select>
             </label>
           </div>
+          <div class="field" id="dragWrap">
+            <label class="check"><input type="checkbox" id="dragOne"> Dragging moves the stamp on this photo only</label>
+            <button class="btn ghost small" id="posClear" hidden>Use the shared position on this photo</button>
+          </div>
         </div>
         <p class="hint" id="stHint">Uses the camera's own digits, taken from real ES70 photos. Removing a stamp rebuilds the background from its surroundings: it looks best on plain areas.</p>
       </details>
@@ -170,11 +179,21 @@
               <option value="1024">1M · 1024×768</option>
             </select>
           </label>
-          <label>Rotate
+          <label>Crop
+            <select id="outCrop">
+              <option value="none">None (4:3)</option>
+              <option value="3:2">3:2</option>
+              <option value="16:9">16:9</option>
+              <option value="1:1">1:1 square</option>
+            </select>
+          </label>
+        </div>
+        <div class="field">
+          <label>Rotate <small>(this photo, or all selected if it is selected · R / Shift+R)</small>
             <span class="rot">
-              <button class="btn ghost small" id="rotL" title="Rotate left">⟲</button>
+              <button class="btn ghost small" id="rotL" title="Rotate left (Shift+R)">⟲</button>
               <output id="rotOut">0°</output>
-              <button class="btn ghost small" id="rotR" title="Rotate right">⟳</button>
+              <button class="btn ghost small" id="rotR" title="Rotate right (R)">⟳</button>
             </span>
           </label>
         </div>
@@ -191,6 +210,7 @@
         </div>
         <label class="check" id="dirWrap" hidden><input type="checkbox" id="useDir"> Save straight into a folder (instead of a ZIP)</label>
         <p class="hint" id="outHint"></p>
+        <button class="btn ghost small" id="resetAll" title="Back to the default settings, and drop per-photo dates, positions and rotations">Reset all settings</button>
       </details>
 
       <div class="export">
