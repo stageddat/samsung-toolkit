@@ -235,6 +235,26 @@
     return out;
   }
 
+  // Rewrite the date tags of an EXIF APP1 segment found at buf[at], in place (same length).
+  function patchSegDates(buf, at, date) {
+    if (!(buf[at] === 0xFF && buf[at + 1] === 0xE1)) return;
+    const end = at + 2 + ((buf[at + 2] << 8) | buf[at + 3]);
+    if (end > buf.length) return;
+    let info;
+    try { info = read(concat([new Uint8Array([0xFF, 0xD8]), buf.subarray(at, end)])); } catch (e) { return; }
+    if (!info.hasExif) return;
+    const s = new TextEncoder().encode(formatExifDate(date));
+    for (const k in info.dates) buf.set(s, at + 10 + info.dates[k].off);
+  }
+
+  // Start of the MPF screennail inside the file, or -1.
+  function screennailStart(bytes, info) {
+    const m = info.mpf;
+    if (!m || m.entries.length < 2) return -1;
+    const at = m.tiffStart + m.entries[1].offset;
+    return at > 0 && at + 4 < bytes.length && bytes[at] === 0xFF && bytes[at + 1] === 0xD8 ? at : -1;
+  }
+
   // Lossless: only the metadata changes, the image data is copied byte for byte.
   function rewriteDatesOnly(bytes, info, date) {
     if (!info.hasExif) {
@@ -244,7 +264,15 @@
     const t = info.app1.start + 10;
     const s = new TextEncoder().encode(formatExifDate(date));
     for (const k in info.dates) out.set(s, t + info.dates[k].off);
+    // the screennail may carry its own copy of the dates
+    const sn = screennailStart(out, info);
+    if (sn > 0) patchSegDates(out, sn + 2, date);
     return out;
+  }
+
+  // Bytes available for a new embedded thumbnail (the APP1 segment is capped at 64 KB).
+  function thumbRoom(info) {
+    return info.hasExif && info.thumb ? 0xFFFF - 8 - info.thumb.off : 0;
   }
 
   // Put the original (patched) metadata into a freshly encoded JPEG from a canvas.
@@ -266,14 +294,15 @@
     // Rebuild the camera layout (MPF index + Samsung block + screennail) when the original had it.
     const mpf = info.mpf;
     if (mpf && mpf.entries.length === 2 && opts.screennail) {
-      const sn0 = mpf.tiffStart + mpf.entries[1].offset;
+      const sn0 = screennailStart(origBytes, info);
       let snApp1 = new Uint8Array(0);
-      if (sn0 > 0 && sn0 < origBytes.length - 4) {
+      if (sn0 > 0) {
         try {
           const s = segments(origBytes.subarray(sn0)).find((x) => x.marker === 0xE1);
-          if (s) snApp1 = origBytes.subarray(sn0 + s.start, sn0 + s.end);
+          if (s) snApp1 = origBytes.slice(sn0 + s.start, sn0 + s.end);
         } catch (e) { /* no usable header in the old screennail */ }
       }
+      if (snApp1.length && opts.date != null) patchSegDates(snApp1, 0, opts.date);
       const sn = concat([SOI, snApp1, jpegBody(opts.screennail)]);
       const app2 = origBytes.slice(mpf.seg.start, mpf.seg.end);
       const appf = info.appSegs.map((s) => origBytes.subarray(s.start, s.end));
@@ -289,5 +318,5 @@
     return concat([SOI, app1, body]);
   }
 
-  window.Exif = { read, thumbnailBlob, rewriteDatesOnly, transplant, parseExifDate, formatExifDate, naiveFromLocal };
+  window.Exif = { read, thumbnailBlob, rewriteDatesOnly, transplant, thumbRoom, parseExifDate, formatExifDate, naiveFromLocal };
 })();
