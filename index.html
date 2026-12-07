@@ -111,12 +111,21 @@
                 <option value="bl">Bottom left</option>
                 <option value="tr">Top right</option>
                 <option value="tl">Top left</option>
+                <option value="custom">Custom (drag it on the photo)</option>
               </select>
             </label>
           </div>
           <div class="field">
             <label class="slider">Size <output id="stSizeOut">100%</output>
               <input type="range" id="stSize" min="40" max="200" step="5" value="100">
+            </label>
+          </div>
+          <div class="field" id="stRotWrap" hidden>
+            <label>When the photo is rotated
+              <select id="stRot">
+                <option value="frame">Turn with the photo (like the camera)</option>
+                <option value="upright">Keep upright, along the new bottom</option>
+              </select>
             </label>
           </div>
         </div>
