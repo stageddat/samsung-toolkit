@@ -20,6 +20,7 @@ Everything runs in your browser. Photos never leave your computer.
 
 **Date & time (EXIF)**
 - Shift dates by days / hours / minutes, or set the real date of one photo and apply the same offset to every selected photo.
+- Give a single photo its own date, independent of the shared setting.
 - Date-only changes are lossless: the image data is copied byte for byte, only the date fields are rewritten.
 - Dates are handled as wall-clock times, so no surprise one-hour shifts around daylight saving changes.
 
@@ -27,7 +28,8 @@ Everything runs in your browser. Photos never leave your computer.
 - Add, replace or remove the yellow camera date stamp.
 - Uses the camera's own glyphs, extracted from real ES70 photos, so a new stamp looks like the original.
 - Formats `DD/MM/YYYY`, `YYYY/MM/DD`, `MM/DD/YYYY`; date only or date + time; 12 h (AM/PM) or 24 h.
-- Position like the camera, or in any corner, at any size.
+- Position like the camera, in any corner, or anywhere: drag the stamp on the photo (for the whole batch, or for one photo only). Any size, always kept inside the picture.
+- On rotated photos the stamp can turn with the picture, as the camera's own stamp does, or stay upright along the new bottom.
 - Removal rebuilds the background from the surrounding pixels (inpainting).
 
 **Adjustments**
@@ -35,12 +37,15 @@ Everything runs in your browser. Photos never leave your computer.
 - Exposure, brightness, contrast, shadows, saturation, warmth, fade, edge-preserving noise reduction, tone curves.
 
 **Output**
-- Resize to the camera's sizes (12M, 5M, 3M, 1M), rotate, choose JPEG quality.
-- Save one photo, or the selection as a ZIP (or straight into a folder in Chromium-based browsers).
+- Resize to the camera's sizes (12M, 5M, 3M, 1M), crop to 3:2, 16:9 or square, choose JPEG quality.
+- Rotate per photo (or the whole selection at once), with `R` / `Shift+R`.
+- Save one photo, or the selection as a ZIP (or straight into a folder in Chromium-based browsers). Big batches are split into ZIP parts of about 400 MB so the browser doesn't run out of memory; photos with the same name from different folders are renamed instead of overwritten.
 - The original EXIF block is kept, including Samsung's MakerNote, with updated date, dimensions and a regenerated embedded thumbnail.
 
 **Viewer**
-- Before/after compare (hold the button or the `C` key), stamp close-up, keyboard navigation (arrows, space to select).
+- Before/after compare (hold the button or the `C` key), stamp close-up, keyboard navigation (arrows, space to select, `R` to rotate).
+- Settings are remembered between visits; **Reset all settings** goes back to the defaults.
+- Works offline: once the hosted page has been opened, it keeps working without a connection.
 
 ## Usage
 
@@ -66,7 +71,18 @@ Typical fix for a camera with a wrong clock:
 - `js/stamp.js`: draws the stamp from the glyph bitmaps in `font.js`, scaled from the camera's 4000×3000 frame. Detection looks for the stamp's yellow ink wrapped in its dark olive outline at the known position. Removal masks the whole stamp, then fills it outside-in from real background pixels (a simplified Telea inpaint), so neighbouring letters don't bleed into the fill.
 - `js/adjust.js`: tone adjustments via a lookup table (monotone cubic curves, levels, gamma, contrast, fade), plus saturation, warmth and a cheap bilateral-style denoiser.
 - `font.js`: the stamp font: per-glyph advance widths plus bit-packed fill and outline masks. It was built with `tools/build_font.py`, which averages every occurrence of each character across real stamped photos (using their EXIF date to know which character is where) and drops pieces of neighbouring glyphs.
+- `js/app.js`: the UI and the pipeline: remove the old stamp, crop, adjust, draw the new stamp, rotate. The slow part is cached, so dragging the stamp only redraws the stamp.
+- `sw.js`: a service worker for offline use. It caches only the app's own files (never photos), fetching fresh copies whenever there is a connection.
 - `vendor/jszip.min.js`: [JSZip](https://stuartk.com/jszip) 3.10.1 for ZIP export.
+
+### Tests
+
+```sh
+npm test                                     # or: node --test tests/*.test.mjs
+ES70_SAMPLES=/path/to/DCIM npm test          # also checks real photos (read-only)
+```
+
+They cover the EXIF writer (lossless date rewrite, MPF offsets, thumbnail, screennail) on a synthetic camera-like file, and the stamp geometry (always inside the picture at every size, position, orientation and crop). No dependencies, just Node 18+. They also run on every push via GitHub Actions.
 
 ### Rebuilding the font
 
@@ -84,11 +100,13 @@ Then wrap the JSON as `window.STAMP_FONT = {...};` in `font.js`. The script assu
 - Stamp geometry was measured on 12M (4000×3000) photos. At other sizes it is scaled proportionally, which may be a few pixels off from where the camera would put it.
 - Stamp removal looks great on plain backgrounds (walls, sky, darkness) and shows a soft patch on faces or detailed textures.
 - JPEG photos only; the camera's `.AVI` videos are not supported.
-- Large batches are processed one by one in the browser; 12M photos take a moment each.
+- Large batches are processed one by one in the browser; 12M photos take a moment each (about 2 s with heavy adjustments).
 
 ## Privacy
 
 There is no network access at runtime: no analytics, no uploads, no external requests. Open the browser's network tab and check for yourself.
+
+This is also enforced: the page's Content Security Policy only lets it load its own files and blocks any request to another site, so even a bug could not send a photo anywhere.
 
 ## License
 

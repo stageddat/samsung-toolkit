@@ -903,6 +903,11 @@
   updateButtons();
   drawPreview();
 
+  // offline support (the hosted page keeps working without a connection once opened)
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    navigator.serviceWorker.register('sw.js').catch(() => { /* offline mode is optional */ });
+  }
+
   // exposed for automated tests
   window.__es70 = { photos, get S() { return S; }, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed, rotate, resetAll };
 })();
