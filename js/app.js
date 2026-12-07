@@ -16,7 +16,7 @@
 
   const S = {
     date: { mode: 'keep', days: 0, hours: 0, minutes: 0, target: null, refId: null },
-    stamp: { action: 'keep', format: 'DMY', content: 'datetime', clock: '12', position: 'camera', size: 100 },
+    stamp: { action: 'keep', format: 'DMY', content: 'datetime', clock: '12', position: 'camera', size: 100, cx: 0.8, cy: 0.9, onRotate: 'frame' },
     adjust: { ...Adjust.DEFAULTS },
     preset: 'none',
     out: { size: 'orig', rotate: 0, quality: 92, name: 'same' },
@@ -239,8 +239,19 @@
       removed = Stamp.remove(img);
       if (removed) ctx.putImageData(img, 0, 0);
     }
-    // 2) rotate
+    // 2) adjustments (per pixel, so doing them before the rotation gives the same result)
+    if (!Adjust.isNeutral(S.adjust)) {
+      const img = ctx.getImageData(0, 0, w, h);
+      Adjust.apply(img, S.adjust);
+      ctx.putImageData(img, 0, 0);
+    }
+    // 3) new stamp, either on the camera frame (it turns with the photo, like the camera's own)...
+    const d = newDate(p);
+    const stampIt = (S.stamp.action === 'add' || (S.stamp.action === 'replace' && removed)) && d != null;
     const rot = ((S.out.rotate % 360) + 360) % 360;
+    const upright = rot && S.stamp.onRotate === 'upright';
+    if (stampIt && !upright) Stamp.draw(ctx, w, h, d, S.stamp);
+    // 4) rotate
     if (rot) {
       const r = document.createElement('canvas');
       r.width = rot === 180 ? w : h; r.height = rot === 180 ? h : w;
@@ -251,19 +262,31 @@
       c = r; ctx = rc;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
-    // 3) adjustments
-    if (!Adjust.isNeutral(S.adjust)) {
-      const img = ctx.getImageData(0, 0, c.width, c.height);
-      Adjust.apply(img, S.adjust);
-      ctx.putImageData(img, 0, 0);
-    }
-    // 4) new stamp
-    const d = newDate(p);
-    if ((S.stamp.action === 'add' || (S.stamp.action === 'replace' && removed)) && d != null) {
-      Stamp.draw(ctx, c.width, c.height, d, S.stamp);
-    }
+    // ...or upright along the bottom of the rotated picture
+    if (stampIt && upright) Stamp.draw(ctx, c.width, c.height, d, S.stamp);
     return { canvas: c, removed };
   }
+
+  // ---------------- rotation geometry ----------------
+  const outRot = () => ((S.out.rotate % 360) + 360) % 360;
+  // rotation between the frame the new stamp is drawn on and the output picture
+  const stampRot = () => (S.stamp.onRotate === 'upright' ? 0 : outRot());
+  // rect {x,y,w,h} on an unrotated fw x fh frame -> same rect on the picture rotated by rot (clockwise)
+  function rotRect(r, fw, fh, rot) {
+    if (rot === 90) return { x: fh - (r.y + r.h), y: r.x, w: r.h, h: r.w };
+    if (rot === 180) return { x: fw - (r.x + r.w), y: fh - (r.y + r.h), w: r.w, h: r.h };
+    if (rot === 270) return { x: r.y, y: fw - (r.x + r.w), w: r.h, h: r.w };
+    return r;
+  }
+  // point as a fraction (a,b) of the rotated picture -> fraction (u,v) of the unrotated frame
+  function unrotFrac(a, b, rot) {
+    if (rot === 90) return [b, 1 - a];
+    if (rot === 180) return [1 - a, 1 - b];
+    if (rot === 270) return [1 - b, a];
+    return [a, b];
+  }
+  // size of the unrotated frame for an output picture of W x H
+  const frameDims = (W, H, rot) => (rot === 90 || rot === 270 ? [H, W] : [W, H]);
 
   // ---------------- preview ----------------
   let previewTimer = null, previewToken = 0;
@@ -290,13 +313,18 @@
         // full resolution, then show the stamp area as large as fits (never above 1:1)
         const full = renderBitmap(p, bmp, 1, { original: comparing }).canvas;
         const W = full.width, H = full.height;
-        const R = Stamp.stampRegion(W, H), m = Math.round(60 * R.s);
-        let x = R.x0 - m, y = R.y0 - m, cw = R.x1 - R.x0 + 2 * m, ch = R.y1 - R.y0 + 2 * m;
-        if (S.stamp.action === 'add' && S.stamp.position !== 'camera') {
-          cw = Math.round(W * 0.45); ch = Math.round(H * 0.2);
-          x = S.stamp.position.endsWith('r') ? W - cw : 0;
-          y = S.stamp.position.startsWith('b') ? H - ch : 0;
+        // the old stamp lives on the camera frame; map it onto the (maybe rotated) output
+        const [fw, fh] = frameDims(W, H, outRot());
+        const R = Stamp.stampRegion(fw, fh), m = Math.round(60 * R.s);
+        let box = rotRect({ x: R.x0 - m, y: R.y0 - m, w: R.x1 - R.x0 + 2 * m, h: R.y1 - R.y0 + 2 * m }, fw, fh, outRot());
+        const d = newDate(p);
+        if (S.stamp.action === 'add' && d != null) {
+          // frame the new stamp wherever it was drawn, at any size
+          const sr = stampRot(), [bw, bh] = frameDims(W, H, sr);
+          const b = Stamp.bounds(bw, bh, d, S.stamp), mb = Math.round(60 * b.s);
+          box = rotRect({ x: b.x - mb, y: b.y - mb, w: b.w + 2 * mb, h: b.h + 2 * mb }, bw, bh, sr);
         }
+        let x = Math.round(box.x), y = Math.round(box.y), cw = Math.round(box.w), ch = Math.round(box.h);
         cw = Math.min(W, cw); ch = Math.min(H, ch);
         x = Math.max(0, Math.min(W - cw, x)); y = Math.max(0, Math.min(H - ch, y));
         const k = Math.min(1, ((stage.width - 28) * dpr) / cw, ((stage.height - 28) * dpr) / ch);
@@ -308,7 +336,8 @@
         canvas.style.width = out.width / dpr + 'px';
         canvas.style.height = out.height / dpr + 'px';
       } else {
-        const fit = Math.min((stage.width - 28) * dpr / bmp.width, (stage.height - 28) * dpr / bmp.height, 1);
+        const [ow, oh] = frameDims(bmp.width, bmp.height, outRot());   // output is rotated
+        const fit = Math.min((stage.width - 28) * dpr / ow, (stage.height - 28) * dpr / oh, 1);
         const k = Math.min(1, fit / outputScale(bmp.width, bmp.height));
         out = renderBitmap(p, bmp, k, { original: comparing }).canvas;
         canvas.style.width = ''; canvas.style.height = '';
@@ -341,6 +370,8 @@
     } else if (S.stamp.action === 'add' && p.hasStamp) {
       st.textContent = 'This photo already has a stamp. Use “Replace existing stamp” to avoid two dates.';
       st.classList.add('warn');
+    } else if (S.stamp.action === 'add') {
+      st.textContent = 'Drag the stamp on the photo (whole-photo view) to move it. Pick a position above to go back to a preset spot.';
     } else {
       st.textContent = 'Uses the camera’s own digits, taken from real ES70 photos. Removing a stamp rebuilds the background from its surroundings: it looks best on plain areas.';
     }
@@ -496,7 +527,7 @@
     });
 
     // stamp
-    const stMap = { '#stAction': 'action', '#stFormat': 'format', '#stContent': 'content', '#stClock': 'clock', '#stPos': 'position' };
+    const stMap = { '#stAction': 'action', '#stFormat': 'format', '#stContent': 'content', '#stClock': 'clock', '#stPos': 'position', '#stRot': 'onRotate' };
     for (const [id, key] of Object.entries(stMap)) {
       $(id).value = S.stamp[key];
       $(id).addEventListener('change', (e) => { S.stamp[key] = e.target.value; syncStampUi(); changed(); });
@@ -530,8 +561,8 @@
     $('#outQ').addEventListener('input', (e) => { S.out.quality = +e.target.value; $('#qOut').textContent = S.out.quality; persist(); });
     $('#outName').value = S.out.name;
     $('#outName').addEventListener('change', (e) => { S.out.name = e.target.value; persist(); });
-    $('#rotL').addEventListener('click', () => { S.out.rotate = (S.out.rotate + 270) % 360; $('#rotOut').textContent = S.out.rotate + '°'; changed(); });
-    $('#rotR').addEventListener('click', () => { S.out.rotate = (S.out.rotate + 90) % 360; $('#rotOut').textContent = S.out.rotate + '°'; changed(); });
+    $('#rotL').addEventListener('click', () => { S.out.rotate = (S.out.rotate + 270) % 360; $('#rotOut').textContent = S.out.rotate + '°'; syncStampUi(); changed(); });
+    $('#rotR').addEventListener('click', () => { S.out.rotate = (S.out.rotate + 90) % 360; $('#rotOut').textContent = S.out.rotate + '°'; syncStampUi(); changed(); });
     if (window.showDirectoryPicker) $('#dirWrap').hidden = false;
 
     // library
@@ -562,11 +593,13 @@
       view = b.dataset.view;
       $$('.seg-btn').forEach((x) => x.classList.toggle('on', x === b));
       $('#preview').classList.toggle('pixel', view === 'stamp');
+      syncStampCursor();
       schedulePreview(0);
     }));
     const cmp = $('#compare');
     const startCmp = () => { if (!comparing) { comparing = true; schedulePreview(0); } };
     const endCmp = () => { if (comparing) { comparing = false; schedulePreview(0); } };
+    bindStampDrag();
     cmp.addEventListener('pointerdown', startCmp);
     cmp.addEventListener('pointerup', endCmp);
     cmp.addEventListener('pointerleave', endCmp);
@@ -606,6 +639,62 @@
     return out;
   }
 
+  // ---------------- drag the new stamp on the whole-photo view ----------------
+  const canDragStamp = () => S.stamp.action === 'add' && view === 'fit' && !comparing && current && newDate(current) != null;
+
+  // pointer position in pixels of the frame the stamp is drawn on (the camera frame when it turns with the photo)
+  function canvasPoint(e) {
+    const c = $('#preview'), r = c.getBoundingClientRect(), sr = stampRot();
+    const [u, v] = unrotFrac((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, sr);
+    const [W, H] = frameDims(c.width, c.height, sr);
+    return { x: u * W, y: v * H, W, H };
+  }
+  function stampBox(W, H) {
+    const b = Stamp.bounds(W, H, newDate(current), S.stamp), m = Math.max(6, 20 * b.s);
+    return { x0: b.x - m, y0: b.y - m, x1: b.x + b.w + m, y1: b.y + b.h + m, cx: b.x + b.w / 2, cy: b.y + b.h / 2 };
+  }
+  function overStamp(e) {
+    if (!canDragStamp()) return null;
+    const p = canvasPoint(e), b = stampBox(p.W, p.H);
+    return p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1 ? { p, b } : null;
+  }
+  function syncStampCursor(e) {
+    const c = $('#preview');
+    c.style.cursor = drag ? 'grabbing' : e && overStamp(e) ? 'grab' : '';
+  }
+
+  let drag = null;   // {dx, dy}: grab point relative to the stamp centre, in fractions
+  function bindStampDrag() {
+    const c = $('#preview');
+    c.addEventListener('pointerdown', (e) => {
+      const hit = overStamp(e);
+      if (!hit) return;
+      e.preventDefault();
+      c.setPointerCapture(e.pointerId);
+      const { p, b } = hit;
+      drag = { dx: (p.x - b.cx) / p.W, dy: (p.y - b.cy) / p.H };
+      // start from wherever the stamp is now (camera spot or a corner)
+      S.stamp.cx = b.cx / p.W; S.stamp.cy = b.cy / p.H;
+      if (S.stamp.position !== 'custom') { S.stamp.position = 'custom'; syncStampUi(); }
+      syncStampCursor(e);
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!drag) { syncStampCursor(e); return; }
+      const p = canvasPoint(e);
+      S.stamp.cx = Math.min(1, Math.max(0, p.x / p.W - drag.dx));
+      S.stamp.cy = Math.min(1, Math.max(0, p.y / p.H - drag.dy));
+      schedulePreview(16);
+    });
+    const end = (e) => {
+      if (!drag) return;
+      drag = null;
+      syncStampCursor(e);
+      changed();
+    };
+    c.addEventListener('pointerup', end);
+    c.addEventListener('pointercancel', end);
+  }
+
   function syncStampUi() {
     const a = S.stamp.action;
     const drawing = a === 'add' || a === 'replace';
@@ -615,6 +704,7 @@
     if (a === 'replace') $('#stPos').value = 'camera';
     else $('#stPos').value = S.stamp.position;
     $('#stSizeOut').textContent = S.stamp.size + '%';
+    $('#stRotWrap').hidden = !outRot();   // only matters once the photo is rotated
   }
   // 'replace' always redraws where the camera had it
   const origDraw = Stamp.draw;

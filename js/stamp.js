@@ -10,6 +10,8 @@
   const PAD = F.pad;                         // glyph window starts PAD px left of the pen
   const BOTTOM_GAP = 3000 - ORIGIN_Y;        // distance from glyph window top to image bottom
   const INK_TOP = 7, INK_BOTTOM = 100;       // visible rows inside the glyph window
+  // right margin of the camera's longest stamp ("DD/MM/YYYY hh:mm PM"), in reference pixels
+  const CAM_RIGHT = REF_W - ORIGIN_X - [...'00/00/0000 00:00 PM'].reduce((w, ch) => w + (F.glyphs[ch] || F.glyphs[' ']).adv, 0);
 
   // ---------- glyph bitmaps ----------
   const glyphCanvas = {};
@@ -79,8 +81,20 @@
       case 'bl': x = m; y = H - m - INK_BOTTOM * s; break;
       case 'tr': x = W - m - inkW; y = m - INK_TOP * s; break;
       case 'tl': x = m; y = m - INK_TOP * s; break;
-      default:   // exactly where this camera puts it
-        x = ORIGIN_X * s; y = H - BOTTOM_GAP * s;
+      case 'custom': {
+        // (cx, cy) = centre of the ink as a fraction of the image, kept fully inside the picture
+        const inkH = (INK_BOTTOM - INK_TOP) * s;
+        const ix = Math.min(Math.max(0, o.cx * W - inkW / 2), Math.max(0, W - inkW));
+        const iy = Math.min(Math.max(0, o.cy * H - inkH / 2), Math.max(0, H - inkH));
+        x = ix; y = iy - INK_TOP * s; break;
+      }
+      default: {
+        // exactly where this camera puts it at 100 %; a bigger stamp keeps the same baseline
+        // and grows to the left when it would otherwise run past the camera's right margin
+        const b = Math.max(W, H) / REF_W;
+        x = Math.min(ORIGIN_X * b, W - CAM_RIGHT * b - inkW);
+        y = H - (BOTTOM_GAP - INK_BOTTOM) * b - INK_BOTTOM * s;
+      }
     }
     return { s, x, y };
   }
@@ -97,6 +111,13 @@
     ctx.drawImage(canvas, x - PAD * s, y, canvas.width * s, GH * s);
     ctx.restore();
     return text;
+  }
+
+  // Box covering the drawn ink, in image pixels (for the close-up view).
+  function bounds(W, H, t, o) {
+    const adv = textAdvance(stampText(t, o));
+    const { s, x, y } = placement(W, H, adv, o);
+    return { x, y: y + INK_TOP * s, w: adv * s, h: (INK_BOTTOM - INK_TOP) * s, s };
   }
 
   // ---------- detection / removal (camera position only) ----------
@@ -240,5 +261,5 @@
 
   function detect(img) { return !!findStamp(img.data, img.width, img.height); }
 
-  window.Stamp = { draw, remove, detect, stampText, stampRegion };
+  window.Stamp = { draw, bounds, remove, detect, stampText, stampRegion };
 })();
