@@ -100,7 +100,16 @@ npm test                                     # or: node --test tests/*.test.mjs
 ES70_SAMPLES=/path/to/DCIM npm test          # also checks real photos (read-only)
 ```
 
-They cover the EXIF writer (lossless date rewrite, MPF offsets, thumbnail, screennail) on a synthetic camera-like file, and the stamp geometry (always inside the picture at every size, position, orientation and crop). No dependencies, just Node 18+. They also run on every push via GitHub Actions.
+They cover the EXIF writer (lossless date rewrite, MPF offsets, thumbnail, screennail) on a synthetic camera-like file, and the stamp geometry (always inside the picture at every size, position, orientation and crop). No dependencies, just Node 18+.
+
+End-to-end tests drive the real page in a headless Chromium with [Playwright](https://playwright.dev): load a photo, set the date, add and remove the stamp, rotate, save one photo and a ZIP, then check the saved files. They use a synthetic test picture and need Python 3 for the local server.
+
+```sh
+npm ci && npx playwright install chromium    # once
+npm run test:e2e
+```
+
+Both suites run on every push and pull request via GitHub Actions.
 
 ### Rebuilding the font
 

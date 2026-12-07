@@ -1,0 +1,104 @@
+// End-to-end: load a photo through the real UI, change things, save, and check the saved file.
+// The fixture is synthetic (a 4000x3000 gradient with camera-like EXIF dates), not a real photo.
+import { test, expect } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const FIXTURE = join(here, 'fixtures/SAM_0001.JPG');
+
+globalThis.window = globalThis.window || {};
+vm.runInThisContext(readFileSync(join(here, '../../js/exif.js'), 'utf8'));
+const Exif = window.Exif;
+const exifDate = (bytes) => Exif.read(bytes).date;
+
+// fails the test on any uncaught error in the page
+test.beforeEach(async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  page.errors = errors;
+  await page.goto('index.html');
+});
+test.afterEach(async ({ page }) => { expect(page.errors).toEqual([]); });
+
+async function load(page, files) {
+  await page.setInputFiles('#pickFiles', files);
+  await page.waitForFunction((n) => window.__es70 && __es70.photos.length === n
+    && __es70.photos.every((p) => p.hasStamp !== null), Array.isArray(files) ? files.length : 1);
+  await expect(page.locator('#preview')).toBeVisible();
+}
+
+const photo = (page, i = 0) => page.evaluate((i) => {
+  const p = __es70.photos[i];
+  return { w: p.w, h: p.h, hasStamp: p.hasStamp };
+}, i);
+
+// clicks a save button and returns the downloaded file's name and bytes
+async function save(page, button = '#saveOne') {
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.click(button)]);
+  return { name: dl.suggestedFilename(), bytes: new Uint8Array(readFileSync(await dl.path())) };
+}
+
+test('loads a photo and reads its date', async ({ page }) => {
+  await load(page, FIXTURE);
+  expect(await photo(page)).toEqual({ w: 4000, h: 3000, hasStamp: false });
+  await expect(page.locator('#meta')).toContainText('SAM_0001.JPG');
+  await expect(page.locator('#meta')).toContainText('01/01/2010 00:14:00');
+});
+
+test('setting the date rewrites the EXIF date without touching the picture', async ({ page }) => {
+  await load(page, FIXTURE);
+  await page.check('input[name=dateMode][value=set]');
+  await page.fill('#setDate', '2025-06-14T21:08:00');
+  await expect(page.locator('#meta .new')).toContainText('14/06/2025 21:08:00');
+
+  const out = await save(page);
+  expect(exifDate(out.bytes)).toBe(Exif.parseExifDate('2025:06:14 21:08:00'));
+  // lossless: same size as the original, only header bytes differ
+  const src = readFileSync(FIXTURE);
+  expect(out.bytes.length).toBe(src.length);
+  const tail = 50_000;
+  expect(Buffer.from(out.bytes.subarray(-tail)).equals(src.subarray(-tail))).toBe(true);
+});
+
+test('a stamp that is added is found again, and removing it leaves no stamp', async ({ page }) => {
+  await load(page, FIXTURE);
+  await page.selectOption('#stAction', 'add');
+  const stamped = await save(page);
+
+  await page.click('#clearAll');
+  await load(page, { name: 'stamped.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(stamped.bytes) });
+  expect((await photo(page)).hasStamp).toBe(true);
+
+  await page.selectOption('#stAction', 'remove');
+  const clean = await save(page);
+  await page.click('#clearAll');
+  await load(page, { name: 'clean.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(clean.bytes) });
+  expect((await photo(page)).hasStamp).toBe(false);
+});
+
+test('rotating with R turns the saved picture', async ({ page }) => {
+  await load(page, FIXTURE);
+  await page.locator('body').press('r');
+  const out = await save(page);
+
+  await page.click('#clearAll');
+  await load(page, { name: 'rotated.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(out.bytes) });
+  const p = await photo(page);
+  expect([p.w, p.h]).toEqual([3000, 4000]);
+});
+
+test('saving several photos gives one ZIP', async ({ page }) => {
+  const src = readFileSync(FIXTURE);
+  await load(page, [
+    { name: 'SAM_0001.JPG', mimeType: 'image/jpeg', buffer: src },
+    { name: 'SAM_0002.JPG', mimeType: 'image/jpeg', buffer: Buffer.concat([src, Buffer.from([0])]) },
+  ]);
+  await page.click('#selAll');
+  const out = await save(page, '#saveSel');
+  expect(out.name).toMatch(/\.zip$/);
+  expect([...out.bytes.subarray(0, 4)]).toEqual([0x50, 0x4b, 0x03, 0x04]);   // "PK\3\4"
+});
