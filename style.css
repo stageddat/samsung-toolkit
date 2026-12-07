@@ -91,10 +91,18 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
 }
 .tile.selected .sel { background: var(--accent); border-color: var(--accent); }
 .tile.selected .sel::after { content: "✓"; }
+.tile .badges { position: absolute; top: 5px; right: 5px; display: flex; gap: 3px; }
 .tile .badge {
-  position: absolute; top: 5px; right: 5px; font-size: 10px; padding: 1px 5px; border-radius: 4px;
+  font-size: 10px; padding: 1px 5px; border-radius: 4px;
   background: rgba(0,0,0,.6); color: var(--accent); border: 1px solid rgba(255,255,83,.5);
 }
+.tile img.r90 { transform: rotate(90deg) scale(1.34); }
+.tile img.r180 { transform: rotate(180deg); }
+.tile img.r270 { transform: rotate(270deg) scale(1.34); }
+.inline { display: flex; gap: 6px; align-items: center; }
+.inline input { flex: 1; min-width: 0; }
+.field label small { font-size: 11px; }
+#resetAll { margin-top: 10px; }
 .drop-hint { padding: 30px 18px; text-align: center; color: var(--muted); }
 .drop-hint strong { color: var(--text); }
 body.dragging .library { outline: 2px dashed var(--accent); outline-offset: -8px; }
