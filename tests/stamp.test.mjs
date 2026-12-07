@@ -26,6 +26,20 @@ test('camera position at 100 % matches the camera', () => {
   assert.equal(Math.round(b.y + b.h), 2760);
 });
 
+test('camera position starts at the camera spot whatever the text (AM is wider than PM)', () => {
+  for (const h of [1, 13]) {
+    const t = Date.UTC(2010, 0, 1, h, 31);
+    const b = Stamp.bounds(4000, 3000, t, { ...formats[0], position: 'camera', size: 100 });
+    assert.equal(Math.round(b.x), 2648, Stamp.stampText(t, formats[0]));
+  }
+});
+
+test('the removal search region covers the whole stamp at the camera spot', () => {
+  const R = Stamp.stampRegion(4000, 3000);
+  const b = Stamp.bounds(4000, 3000, T, { ...formats[0], position: 'camera', size: 100 });
+  assert.ok(R.x0 <= b.x - 40 && R.x1 >= b.x + b.w);
+});
+
 test('bigger camera stamps grow to the left and keep the baseline', () => {
   const base = Stamp.bounds(4000, 3000, T, { ...formats[0], position: 'camera', size: 100 });
   const big = Stamp.bounds(4000, 3000, T, { ...formats[0], position: 'camera', size: 150 });
@@ -45,6 +59,11 @@ test('the stamp always fits inside the picture', () => {
       assert.ok(b.x + b.w <= W + 0.5 && b.y + b.h <= H + 0.5, where + ' ends outside');
     }
   }
+});
+
+test('when the camera spot does not fit, the stamp keeps a right margin', () => {
+  const b = Stamp.bounds(3000, 3000, T, { ...formats[0], position: 'camera', size: 100, uncrop: 4 / 3 });
+  assert.ok(3000 - (b.x + b.w) >= 100);
 });
 
 test('a crop keeps the stamp at the size of the uncropped photo', () => {
