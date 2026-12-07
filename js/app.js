@@ -464,7 +464,7 @@
   function syncPhotoUi() {
     const p = current;
     $('#rotOut').textContent = rotOf(p) + '°';
-    $('#oneDate').value = p ? toLocalInput(newDate(p)) : '';
+    if (document.activeElement !== $('#oneDate')) $('#oneDate').value = p ? toLocalInput(newDate(p)) : '';
     $('#oneClear').hidden = !(p && p.dateOverride != null);
     $('#posClear').hidden = !(p && p.stampPos);
     $('#stRotWrap').hidden = !photos.some((x) => rotOf(x));   // only matters once a photo is rotated
@@ -893,6 +893,7 @@
 
   function changed() {
     persist();
+    syncPhotoUi();   // e.g. "only this photo" shows the date the shared setting now gives
     photos.forEach(updateTile);
     updateMeta();
     schedulePreview();

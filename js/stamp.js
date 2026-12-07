@@ -10,8 +10,6 @@
   const PAD = F.pad;                         // glyph window starts PAD px left of the pen
   const BOTTOM_GAP = 3000 - ORIGIN_Y;        // distance from glyph window top to image bottom
   const INK_TOP = 7, INK_BOTTOM = 100;       // visible rows inside the glyph window
-  // right margin of the camera's longest stamp ("DD/MM/YYYY hh:mm PM"), in reference pixels
-  const CAM_RIGHT = REF_W - ORIGIN_X - [...'00/00/0000 00:00 PM'].reduce((w, ch) => w + (F.glyphs[ch] || F.glyphs[' ']).adv, 0);
 
   // ---------- glyph bitmaps ----------
   const glyphCanvas = {};
@@ -92,9 +90,11 @@
         x = ix; y = iy - INK_TOP * s; break;
       }
       default: {
-        // exactly where this camera puts it at 100 %; a bigger stamp keeps the same baseline
-        // and grows to the left when it would otherwise run past the camera's right margin
-        x = Math.max(0, Math.min(ORIGIN_X * b, W - CAM_RIGHT * b - inkW));
+        // exactly where this camera puts it up to 100 %; a bigger stamp keeps the same baseline and
+        // right end as at 100 % and grows to the left; on narrow pictures it is pushed back inside
+        x = ORIGIN_X * b + Math.min(0, adv * b - inkW);
+        // doesn't fit (cropped or portrait picture): keep a margin like the camera's right one
+        if (x + inkW > W) x = Math.max(0, W - inkW - Math.min(120 * b, (W - inkW) / 2));
         y = H - (BOTTOM_GAP - INK_BOTTOM) * b - INK_BOTTOM * s;
       }
     }
@@ -125,7 +125,8 @@
   // ---------- detection / removal (camera position only) ----------
   function stampRegion(W, H) {
     const s = Math.max(W, H) / REF_W;
-    const x0 = Math.max(0, Math.floor((ORIGIN_X - 20) * s)), x1 = Math.min(W, Math.ceil(3880 * s));
+    // generous on the left: any ink left outside the region would be used as background by the fill
+    const x0 = Math.max(0, Math.floor((ORIGIN_X - 80) * s)), x1 = Math.min(W, Math.ceil(3880 * s));
     const y0 = Math.max(0, Math.floor((H - BOTTOM_GAP * s) - 4 * s)), y1 = Math.min(H, Math.ceil(H - BOTTOM_GAP * s + (GH + 4) * s));
     return { s, x0, x1, y0, y1 };
   }
@@ -238,18 +239,39 @@
       if (sw) { data[p] = sr / sw; data[p + 1] = sg / sw; data[p + 2] = sb / sw; }
       known[i] = 1;
     }
-    // two light smoothing passes inside the hole to hide streaks
-    for (let pass = 0; pass < 2; pass++) {
-      for (const i of order) {
-        const x = i % bw, y = (i / bw) | 0;
-        if (x < 1 || y < 1 || x >= bw - 1 || y >= bh - 1) continue;
-        const p = ((y + oy) * W + x + ox) * 4;
-        for (let c = 0; c < 3; c++) {
-          let s = 0;
-          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s += data[p + (dy * W + dx) * 4 + c];
-          data[p + c] = s / 9;
-        }
-      }
+    // The outside-in fill leaves streaks and a seam where the fronts meet. Relax it into a smooth
+    // (harmonic) blend of the border, then put back grain like the photo's own noise.
+    const n = bw * bh, buf = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+    for (let i = 0; i < n; i++) {
+      const p = (((i / bw) | 0) + oy) * W * 4 + ((i % bw) + ox) * 4;
+      buf[0][i] = data[p]; buf[1][i] = data[p + 1]; buf[2][i] = data[p + 2];
+    }
+    const inner = order.filter((i) => { const x = i % bw, y = (i / bw) | 0; return x > 0 && y > 0 && x < bw - 1 && y < bh - 1; });
+    let depth = 0;
+    for (const i of inner) if (dist[i] > depth) depth = dist[i];
+    const omega = 1.85, iters = Math.min(400, 40 + 2 * depth);   // enough sweeps to reach the middle of the hole
+    for (let it = 0; it < iters; it++) {
+      for (const b of buf) for (const i of inner) b[i] += omega * ((b[i - 1] + b[i + 1] + b[i - bw] + b[i + bw]) / 4 - b[i]);
+    }
+    // grain: local noise of the known pixels around the hole (difference from a 3x3 mean)
+    let ss = 0, cnt = 0;
+    for (let y = 1; y < bh - 1; y++) for (let x = 1; x < bw - 1; x++) {
+      const i = y * bw + x;
+      if (hole[i]) continue;
+      let near = false;
+      for (let d = -3; d <= 3 && !near; d++) { const j = i + d * bw; if (j >= 0 && j < n && hole[j]) near = true; }
+      if (!near) continue;
+      const b = buf[1];
+      const m = (b[i - bw - 1] + b[i - bw] + b[i - bw + 1] + b[i - 1] + b[i + 1] + b[i + bw - 1] + b[i + bw] + b[i + bw + 1]) / 8;
+      ss += (b[i] - m) * (b[i] - m); cnt++;
+    }
+    const sigma = cnt ? Math.min(12, Math.sqrt(ss / cnt) * 0.85) : 0;
+    let seed = 12345;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+    for (const i of order) {
+      const g = sigma ? (rnd() + rnd() + rnd() - 1.5) * 2 * sigma : 0;   // ~gaussian, same for all channels
+      const p = (((i / bw) | 0) + oy) * W * 4 + ((i % bw) + ox) * 4;
+      data[p] = buf[0][i] + g; data[p + 1] = buf[1][i] + g; data[p + 2] = buf[2][i] + g;
     }
   }
 

@@ -8,13 +8,31 @@ Everything runs in your browser. Photos never leave your computer.
 
 **▶ Try it: [stageddat.github.io/samsung-toolkit](https://stageddat.github.io/samsung-toolkit/)**
 
-![Walkthrough: load a photo, set the real date, replace the stamp, rescue a dark shot](docs/demo.gif)
+![Walkthrough: load photos with a reset clock, set the real date, replace the stamp, apply a look, save the batch](docs/demo.gif)
 
-![Before and after: wrong burned-in date and dark exposure, fixed](docs/before-after.jpg)
+![Before and after: the stamp says 01/01/2010 after a clock reset; fixed to the real date with a Punchy look](docs/before-after.jpg)
 
-<sub>The demo picture is synthetic (generated for this README), stamped with the app itself.</sub>
+<sub>All pictures in this README are real ES70 shots, processed with the app itself. The dates shown are invented, and the photos were cropped so they don't show where they were taken.</sub>
 
 > **Vibe coded.** This project was written by [Claude](https://claude.com/claude-code) (Anthropic's AI) in a single conversation, guided and tested on real photos by its owner. Read the code before trusting it with your only copy of anything, and keep backups.
+
+## Showcase
+
+**Replace or remove the burned-in stamp.** The old ink is rebuilt from the surrounding sky, and the new date is drawn with the camera's own digits, in the same place and size.
+
+![Stamp close-up: the wrong stamp, the replaced one, and the stamp removed](docs/stamp-closeup.jpg)
+
+**Any of the camera's formats**, date only or date and time, 12 or 24 hours.
+
+![The same photo stamped as DD/MM/YYYY 12 h, YYYY/MM/DD 24 h and MM/DD/YYYY date only](docs/stamp-formats.jpg)
+
+**One-click looks**, plus manual exposure, contrast, shadows, colour and noise controls.
+
+![The same photo with each preset: None, Dark party rescue, Auto levels, Vintage, Punchy, Black & white](docs/presets.jpg)
+
+**Rotate and crop without losing the stamp.** It can turn with the photo like the camera's own stamp, stay upright along the new bottom edge, and it keeps its size when the picture is cropped.
+
+![A rotated photo with the stamp turned with it, the same photo with the stamp upright, and a square crop](docs/rotate-crop.jpg)
 
 ## Features
 
