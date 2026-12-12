@@ -119,7 +119,7 @@ npm ci && npx playwright install chromium    # once
 npm run test:e2e
 ```
 
-Both suites run on every push and pull request via GitHub Actions.
+Both suites run on every push and pull request via GitHub Actions. The site on GitHub Pages is deployed from `main` only after both have passed.
 
 ### Rebuilding the font
 
