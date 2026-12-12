@@ -257,6 +257,7 @@
       $('#setDate').value = toLocalInput(newDate(p));
     }
     syncPhotoUi();
+    syncZoomUi();
     updateButtons();
     updateMeta();
     schedulePreview();
@@ -349,14 +350,20 @@
   }
 
   // ---------------- pipeline ----------------
-  let bitmapCache = null;   // {id, bmp}
-  async function bitmapFor(p) {
-    if (bitmapCache && bitmapCache.id === p.id) return bitmapCache.bmp;
-    const bmp = await createImageBitmap(p.file);
-    p.w = bmp.width; p.h = bmp.height;
-    if (bitmapCache && bitmapCache.bmp.close) bitmapCache.bmp.close();
-    bitmapCache = { id: p.id, bmp };
-    return bmp;
+  // The decoded photo being shown. The promise is cached, so calls made while it is still decoding share
+  // one bitmap (two decodes would close the first one while a preview is still drawing it).
+  let bitmapCache = null;   // {id, promise}
+  function bitmapFor(p) {
+    if (bitmapCache && bitmapCache.id === p.id) return bitmapCache.promise;
+    const prev = bitmapCache;
+    const promise = createImageBitmap(p.file).then((bmp) => {
+      p.w = bmp.width; p.h = bmp.height;
+      if (prev) prev.promise.then((b) => b.close && b.close(), () => {});
+      return bmp;
+    });
+    bitmapCache = { id: p.id, promise };
+    promise.catch(() => { if (bitmapCache && bitmapCache.promise === promise) bitmapCache = null; });
+    return promise;
   }
 
   function needsPixelsFor(p, w, h) {
@@ -449,6 +456,162 @@
     return r;
   }
 
+  // ---------------- zoom (whole-photo view) ----------------
+  // Like Photoshop: Ctrl (or Alt) + wheel zooms around the pointer, the wheel scrolls, Space + drag or a plain
+  // drag moves around, Ctrl + / Ctrl - zoom in steps, Ctrl+0 fits, Ctrl+1 shows real pixels (100 %).
+  let zoom = null;                    // null = fit to the screen; else device pixels per pixel of the saved photo
+  let zoomCx = 0.5, zoomCy = 0.5;     // centre of the view, as fractions of the shown picture
+  let viewRect = { x: 0, y: 0, w: 1, h: 1 };   // part of the picture the canvas shows now (fractions)
+  let fullCache = null;               // the whole picture at full size, so moving around is just a copy
+  const ZOOM_MAX = 16, ZOOM_STEPS = [0.125, 0.25, 0.333, 0.5, 0.667, 1, 1.5, 2, 3, 4, 6, 8, 12, 16];
+
+  // size of the shown picture (cropped, rotated, at output size), of the room on screen, and the fit zoom
+  function zoomInfo() {
+    const p = current;
+    if (!p || !p.w) return null;
+    // (comparing while zoomed shows the same crop of the original, so the crop always counts here)
+    const ks = outputScale(p.w, p.h), c = cropRect(p.w, p.h);
+    const [ow, oh] = frameDims(c.w * ks, c.h * ks, rotOf(p));
+    const st = $('#stage').getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    const sw = Math.max(1, (st.width - 28) * dpr), sh = Math.max(1, (st.height - 28) * dpr);
+    return { ow, oh, sw, sh, fit: Math.min(sw / ow, sh / oh, 1), st, dpr };
+  }
+  const zoomed = () => zoom != null && view === 'fit';
+
+  // keep the view inside the picture (or centred when the picture is smaller than the screen)
+  function clampCentre(info) {
+    const vw = Math.min(1, info.sw / zoom / info.ow), vh = Math.min(1, info.sh / zoom / info.oh);
+    zoomCx = vw >= 1 ? 0.5 : Math.min(1 - vw / 2, Math.max(vw / 2, zoomCx));
+    zoomCy = vh >= 1 ? 0.5 : Math.min(1 - vh / 2, Math.max(vh / 2, zoomCy));
+  }
+
+  // zoom to z, keeping the picture point under (clientX, clientY) where it is (the stage centre by default)
+  function setZoom(z, clientX, clientY) {
+    if (view !== 'fit') $('.seg-btn[data-view=fit]').click();
+    const info = zoomInfo();
+    if (!info) return;
+    const cur = zoom || info.fit;
+    z = Math.min(ZOOM_MAX, Math.max(info.fit, z));
+    const cx = info.st.left + info.st.width / 2, cy = info.st.top + info.st.height / 2;
+    const dx = ((clientX == null ? cx : clientX) - cx) * info.dpr, dy = ((clientY == null ? cy : clientY) - cy) * info.dpr;
+    // picture point under the pointer, in output pixels
+    const zx0 = zoom ? zoomCx : 0.5, zy0 = zoom ? zoomCy : 0.5;
+    const px = zx0 * info.ow + dx / cur, py = zy0 * info.oh + dy / cur;
+    if (z <= info.fit * 1.001) {
+      zoom = null; zoomCx = zoomCy = 0.5;
+    } else {
+      zoom = z;
+      zoomCx = (px - dx / z) / info.ow; zoomCy = (py - dy / z) / info.oh;
+      clampCentre(info);
+    }
+    syncZoomUi();
+    schedulePreview(0);
+  }
+  function zoomStep(dir, clientX, clientY) {
+    const info = zoomInfo();
+    if (!info) return;
+    const cur = zoom || info.fit;
+    const next = dir > 0 ? ZOOM_STEPS.find((v) => v > cur * 1.01) : [...ZOOM_STEPS].reverse().find((v) => v < cur * 0.99);
+    setZoom(next == null ? (dir > 0 ? ZOOM_MAX : info.fit) : next, clientX, clientY);
+  }
+  // move the view by (dx, dy) screen pixels
+  function pan(dx, dy) {
+    const info = zoomInfo();
+    if (!info || !zoom) return;
+    zoomCx += (dx * info.dpr) / zoom / info.ow;
+    zoomCy += (dy * info.dpr) / zoom / info.oh;
+    clampCentre(info);
+    schedulePreview(0);
+  }
+
+  function syncZoomUi() {
+    const b = $('#zoomBtn');
+    b.textContent = zoomed() ? Math.round(zoom * 100) + '%' : 'Fit';
+    b.disabled = !current;
+    $('#preview').classList.toggle('zoomed', zoomed());
+  }
+
+  // the whole shown picture at output size (or the original, when comparing), kept while only the view moves.
+  // sub: where the shown picture lies in it (the original isn't cropped, so it shows the same crop for the same view)
+  function fullPicture(p, bmp) {
+    const key = JSON.stringify([p.id, bmp.width, bmp.height, comparing, S.out, S.adjust, S.stamp, S.date, p.stampPos,
+      p.rotate, p.dateOverride, p.eyes, S.redeye]);
+    if (fullCache && fullCache.key === key) return fullCache;
+    const c = renderBitmap(p, bmp, 1, { original: comparing, cache: true }).canvas;
+    let sub = { x: 0, y: 0, w: c.width, h: c.height };
+    if (comparing) {
+      const k = outputScale(bmp.width, bmp.height), w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
+      sub = rotRect(cropRect(w, h), w, h, rotOf(p));
+    }
+    fullCache = { key, canvas: c, sub };
+    return fullCache;
+  }
+
+  let panning = null, spaceHeld = false;   // panning: last pointer position while dragging the view
+  function bindZoom() {
+    const stage = $('#stage'), c = $('#preview');
+    stage.addEventListener('wheel', (e) => {
+      if (!current || !current.w) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        // (a trackpad pinch also arrives as Ctrl + wheel)
+        e.preventDefault();
+        const info = zoomInfo();
+        if (!info) return;
+        const d = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+        setZoom((zoom || info.fit) * Math.exp(-Math.max(-300, Math.min(300, d)) * 0.0025), e.clientX, e.clientY);
+      } else if (zoomed()) {
+        e.preventDefault();
+        const k = e.deltaMode === 1 ? 33 : 1;
+        if (e.shiftKey && !e.deltaX) pan(e.deltaY * k, 0); else pan(e.deltaX * k, e.deltaY * k);
+      }
+    }, { passive: false });
+    // drag to move around: with Space held or the middle button always; a plain drag when nothing else uses it
+    // (registered before the stamp and red-eye handlers, so it can take the pointer first)
+    c.addEventListener('pointerdown', (e) => {
+      if (!zoomed()) return;
+      const plain = e.button === 0 && !canMark() && !overStamp(e);
+      if (!(spaceHeld || e.button === 1 || plain)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      c.setPointerCapture(e.pointerId);
+      panning = { x: e.clientX, y: e.clientY };
+      syncStampCursor(e);
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!panning) return;
+      e.stopImmediatePropagation();
+      pan(panning.x - e.clientX, panning.y - e.clientY);
+      panning = { x: e.clientX, y: e.clientY };
+    });
+    const end = (e) => { if (!panning) return; e.stopImmediatePropagation(); panning = null; syncStampCursor(e); };
+    c.addEventListener('pointerup', end);
+    c.addEventListener('pointercancel', end);
+    // double click: fit <-> 100 % at the pointer
+    c.addEventListener('dblclick', (e) => {
+      if (canMark() || view !== 'fit') return;
+      if (zoomed()) setZoom(0); else setZoom(1, e.clientX, e.clientY);
+    });
+    $('#zoomBtn').addEventListener('click', () => (zoomed() ? setZoom(0) : setZoom(1)));
+    // Ctrl/Cmd + / - / 0 / 1, before the browser zooms the page
+    document.addEventListener('keydown', (e) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || !current) return;
+      const k = e.key;
+      if (k === '+' || k === '=') zoomStep(1);
+      else if (k === '-' || k === '_') zoomStep(-1);
+      else if (k === '0') setZoom(0);
+      else if (k === '1') setZoom(1);
+      else return;
+      e.preventDefault();
+    });
+    // Space: hold it to drag the view (while zoomed in)
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== ' ' || !zoomed() || (e.target.closest && e.target.closest('input, select, textarea, button'))) return;
+      e.preventDefault();
+      if (!spaceHeld) { spaceHeld = true; syncStampCursor(); }
+    });
+    document.addEventListener('keyup', (e) => { if (e.key === ' ' && spaceHeld) { spaceHeld = false; syncStampCursor(); } });
+  }
+
   // ---------------- preview ----------------
   let previewTimer = null, previewToken = 0;
   function schedulePreview(delay = 120) {
@@ -501,8 +664,29 @@
         octx.drawImage(full, x, y, cw, ch, 0, 0, out.width, out.height);
         canvas.style.width = out.width / dpr + 'px';
         canvas.style.height = out.height / dpr + 'px';
+      } else if (zoomed()) {
+        // zoomed in: the part of the full-size picture around the view centre, at the zoom level
+        const info = zoomInfo();
+        if (!info || zoom <= info.fit * 1.001) { zoom = null; syncZoomUi(); return drawPreview(); }
+        if (!fullCache) await new Promise((r) => requestAnimationFrame(() => setTimeout(r)));   // let the spinner show
+        if (token !== previewToken) return;
+        clampCentre(info);
+        const { canvas: full, sub } = fullPicture(p, bmp);
+        const vw = Math.min(sub.w, info.sw / zoom), vh = Math.min(sub.h, info.sh / zoom);
+        const x0 = Math.min(sub.w - vw, Math.max(0, zoomCx * sub.w - vw / 2)), y0 = Math.min(sub.h - vh, Math.max(0, zoomCy * sub.h - vh / 2));
+        out = document.createElement('canvas');
+        out.width = Math.max(1, Math.round(vw * zoom)); out.height = Math.max(1, Math.round(vh * zoom));
+        const octx = out.getContext('2d');
+        // real pixels from 200 % on, like Photoshop; smooth below
+        octx.imageSmoothingEnabled = zoom < 2;
+        octx.imageSmoothingQuality = 'high';
+        octx.drawImage(full, sub.x + x0, sub.y + y0, vw, vh, 0, 0, out.width, out.height);
+        viewRect = { x: x0 / sub.w, y: y0 / sub.h, w: vw / sub.w, h: vh / sub.h };
+        canvas.style.width = out.width / dpr + 'px';
+        canvas.style.height = out.height / dpr + 'px';
       } else {
         // fit = scale from the full-size photo to the screen; output is cropped and rotated
+        viewRect = { x: 0, y: 0, w: 1, h: 1 };
         const ks = outputScale(bmp.width, bmp.height);
         const c = comparing ? { w: bmp.width, h: bmp.height } : cropRect(bmp.width, bmp.height);
         const [ow, oh] = frameDims(c.w * ks, c.h * ks, rot);
@@ -510,6 +694,7 @@
         const k = Math.min(1, fit / outputScale(bmp.width, bmp.height));
         out = renderBitmap(p, bmp, k, { original: comparing, cache: true }).canvas;
         canvas.style.width = ''; canvas.style.height = '';
+        if (k < 1) fullCache = null;   // a full-size picture is only kept while zoomed in
       }
       if (token !== previewToken) return;
       canvas.width = out.width; canvas.height = out.height;
@@ -710,10 +895,15 @@
 
   // pointer position in pixels of the frame the stamp is drawn on (the camera frame when it turns with the photo)
   function canvasPoint(e) {
-    const c = $('#preview'), r = c.getBoundingClientRect(), sr = stampRot(current);
-    const [u, v] = unrotFrac((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, sr);
-    const [W, H] = frameDims(c.width, c.height, sr);
+    const c = $('#preview'), sr = stampRot(current);
+    const [u, v] = unrotFrac(...picPoint(e), sr);
+    const [W, H] = frameDims(c.width / viewRect.w, c.height / viewRect.h, sr);
     return { x: u * W, y: v * H, W, H };
+  }
+  // pointer -> fractions of the shown picture (the canvas may show only part of it when zoomed in)
+  function picPoint(e) {
+    const r = $('#preview').getBoundingClientRect();
+    return [viewRect.x + ((e.clientX - r.left) / r.width) * viewRect.w, viewRect.y + ((e.clientY - r.top) / r.height) * viewRect.h];
   }
   function stampBox(W, H) {
     const p = current;
@@ -726,7 +916,8 @@
     return p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1 ? { p, b } : null;
   }
   function syncStampCursor(e) {
-    $('#preview').style.cursor = drag ? 'grabbing' : e && overStamp(e) ? 'grab' : '';
+    $('#preview').style.cursor = drag || panning ? 'grabbing' : e && overStamp(e) ? 'grab'
+      : zoomed() && (spaceHeld || !marking) ? 'grab' : '';
   }
   function setStampPos(cx, cy) {
     if (S.stamp.dragOne) current.stampPos = { cx, cy };
@@ -780,9 +971,9 @@
   function previewToFrame(e) {
     const c = $('#preview'), b = c.getBoundingClientRect(), p = current, rot = rotOf(p);
     const W = p.w, H = p.h, cr = cropRect(W, H);
-    const [u, v] = unrotFrac((e.clientX - b.left) / b.width, (e.clientY - b.top) / b.height, rot);
+    const [u, v] = unrotFrac(...picPoint(e), rot);
     const shownW = rot === 90 || rot === 270 ? cr.h : cr.w;
-    return { x: (cr.x + u * cr.w) / W, y: (cr.y + v * cr.h) / H, k: shownW / b.width };
+    return { x: (cr.x + u * cr.w) / W, y: (cr.y + v * cr.h) / H, k: (shownW * viewRect.w) / b.width };
   }
   // fractions of the camera frame -> pixels of the preview canvas, and canvas px per frame px
   function frameToPreview(fx, fy) {
@@ -790,7 +981,7 @@
     const W = p.w, H = p.h, cr = cropRect(W, H);
     const [a, b] = rotFrac((fx * W - cr.x) / cr.w, (fy * H - cr.y) / cr.h, rot);
     const shownW = rot === 90 || rot === 270 ? cr.h : cr.w;
-    return { x: a * c.width, y: b * c.height, k: c.width / shownW };
+    return { x: ((a - viewRect.x) / viewRect.w) * c.width, y: ((b - viewRect.y) / viewRect.h) * c.height, k: c.width / (shownW * viewRect.w) };
   }
   const canMark = () => marking && view === 'fit' && !comparing && current && current.w;
 
@@ -1038,7 +1229,7 @@
     $('#selNone').addEventListener('click', () => { photos.forEach((p) => { p.selected = false; updateTile(p); }); updateButtons(); });
     $('#clearAll').addEventListener('click', () => {
       photos.forEach((p) => p.thumbUrl && p.thumbUrl.startsWith('blob:') && URL.revokeObjectURL(p.thumbUrl));
-      photos.length = 0; current = null; bitmapCache = null; baseCache = null;
+      photos.length = 0; current = null; bitmapCache = null; baseCache = null; fullCache = null;
       renderGrid(); syncPhotoUi(); updateButtons(); updateMeta(); drawPreview();
     });
 
@@ -1059,9 +1250,11 @@
       view = b.dataset.view;
       $$('.seg-btn').forEach((x) => x.classList.toggle('on', x === b));
       $('#preview').classList.toggle('pixel', view === 'stamp');
+      syncZoomUi();
       syncStampCursor();
       schedulePreview(0);
     }));
+    bindZoom();
     bindEyeMarking();
     bindStampDrag();
     const cmp = $('#compare');
@@ -1077,7 +1270,7 @@
       const i = photos.indexOf(current);
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { e.preventDefault(); if (photos[i + 1]) setCurrent(photos[i + 1]); }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); if (photos[i - 1]) setCurrent(photos[i - 1]); }
-      if (e.key === ' ') { e.preventDefault(); current.selected = !current.selected; updateTile(current); updateButtons(); }
+      if (e.key === ' ' && !zoomed()) { e.preventDefault(); current.selected = !current.selected; updateTile(current); updateButtons(); }
       if (e.key === 'r' || e.key === 'R') { e.preventDefault(); rotate(e.shiftKey ? -90 : 90); }
       if (e.key === 'e' || e.key === 'E') { e.preventDefault(); setMarking(!marking); }
       if (e.key === 'Escape' && marking) setMarking(false);
@@ -1167,7 +1360,7 @@
     for (const p of photos) { p.rotate = 0; p.dateOverride = null; p.stampPos = null; p.eyes = undefined; p.eyesScanned = false; }
     marking = false; reMsg = ''; finderError = null;
     $('#preview').classList.remove('marking');
-    baseCache = null;
+    baseCache = null; fullCache = null;
     syncAllUi();
     changed();
   }
@@ -1191,5 +1384,6 @@
   }
 
   // exposed for automated tests
-  window.__es70 = { photos, get S() { return S; }, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed, rotate, resetAll, scanPhoto, setMarking };
+  window.__es70 = { photos, get S() { return S; }, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed, rotate, resetAll, scanPhoto, setMarking, setZoom,
+    get zoom() { return zoom; }, get viewRect() { return viewRect; } };
 })();
