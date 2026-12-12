@@ -1,10 +1,15 @@
 // Offline support: the app's own files are fetched from the network (revalidated, so every file comes
 // from the same version) and a copy is kept; without a connection the copy is used instead.
 // Photos are never cached or sent anywhere: only the app's own static files go through here.
-const CACHE = 'es70-toolkit-v2';
+const CACHE = 'es70-toolkit-v3';
 const FILES = [
   './', 'index.html', 'style.css', 'font.js',
-  'js/exif.js', 'js/stamp.js', 'js/adjust.js', 'js/app.js', 'vendor/jszip.min.js',
+  'js/exif.js', 'js/stamp.js', 'js/adjust.js', 'js/redeye.js', 'js/eyes.js', 'js/app.js', 'vendor/jszip.min.js',
+];
+// The face finder (~18 MB) is not fetched up front: it is cached the first time red eyes are looked for.
+const LAZY = [
+  'vendor/mediapipe/vision_bundle.mjs', 'vendor/mediapipe/face_landmarker.task',
+  'vendor/mediapipe/wasm/vision_wasm_internal.js', 'vendor/mediapipe/wasm/vision_wasm_internal.wasm',
 ];
 
 self.addEventListener('install', (e) => {
@@ -24,7 +29,7 @@ self.addEventListener('fetch', (e) => {
   // only the app's own files: anything else goes straight to the network, untouched and uncached
   const scope = new URL(self.registration.scope);
   const rel = url.pathname.startsWith(scope.pathname) ? url.pathname.slice(scope.pathname.length) : null;
-  if (rel === null || !FILES.includes(rel === '' ? './' : rel)) return;
+  if (rel === null || !(FILES.includes(rel === '' ? './' : rel) || LAZY.includes(rel))) return;
   e.respondWith(caches.open(CACHE).then(async (cache) => {
     try {
       const res = await fetch(req, { cache: 'no-cache' });

@@ -9,7 +9,9 @@
 
   // ---------------- state ----------------
   // photo: {id, file, name, info, date, dateSrc, thumbUrl, hasStamp, selected, w, h,
-  //         rotate, dateOverride (naive ms or null), stampPos ({cx, cy} or null)}
+  //         rotate, dateOverride (naive ms or null), stampPos ({cx, cy} or null),
+  //         eyes (red eyes to fix: [{x, y, r, kind, auto}] as fractions of the camera frame's width/height,
+  //               r of its width; undefined = not looked for yet)}
   const photos = [];
   let current = null;
   let view = 'fit';
@@ -21,6 +23,7 @@
     stamp: { action: 'keep', format: 'DMY', content: 'datetime', clock: '12', position: 'camera', size: 100,
       cx: 0.8, cy: 0.9, onRotate: 'frame', dragOne: false },
     adjust: { ...Adjust.DEFAULTS },
+    redeye: { auto: false, pupil: 100, darken: 50, catchlight: true },
     preset: 'none',
     out: { size: 'orig', crop: 'none', quality: 92, name: 'same' },
   });
@@ -33,11 +36,12 @@
     if (saved) {
       Object.assign(S.stamp, saved.stamp || {});
       Object.assign(S.out, saved.out || {});
+      Object.assign(S.redeye, saved.redeye || {});
       delete S.out.rotate;   // older versions kept a global rotation
     }
   } catch (e) { /* storage unavailable */ }
   function persist() {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify({ stamp: S.stamp, out: S.out })); } catch (e) { /* ignore */ }
+    try { localStorage.setItem(STORE_KEY, JSON.stringify({ stamp: S.stamp, out: S.out, redeye: S.redeye })); } catch (e) { /* ignore */ }
   }
 
   // ---------------- date helpers ----------------
@@ -226,6 +230,7 @@
     if (p.hasStamp) badges.push(['stamp', 'Has a camera date stamp']);
     if (rotOf(p)) badges.push([rotOf(p) + '°', 'Rotated']);
     if (p.dateOverride != null || p.stampPos) badges.push(['own', 'Has its own date or stamp position']);
+    if (hasEyes(p)) badges.push(['eyes', 'Red eyes fixed']);
     const b = t.querySelector('.badges');
     const html = badges.map(([txt, title]) => `<span class="badge" title="${title}">${txt}</span>`).join('');
     if (b.innerHTML !== html) b.innerHTML = html;
@@ -255,6 +260,92 @@
     updateButtons();
     updateMeta();
     schedulePreview();
+    autoScan(p);
+  }
+
+  // with "fix on every photo" on, a photo is looked at the first time it is shown or saved
+  let finderError = null;
+  async function autoScan(p) {
+    if (!p || !S.redeye.auto || p.eyesScanned || p.scanPromise) return p && p.scanPromise;
+    p.scanPromise = scanPhoto(p).catch((e) => { finderError = e; console.error(e); })
+      .finally(() => { p.scanPromise = null; if (p === current) syncRedEyeUi(); });
+    return p.scanPromise;
+  }
+
+  // ---------------- red eye ----------------
+  const hasEyes = (p) => !!(p && p.eyes && p.eyes.length);
+  const eyeOpts = () => ({ pupil: S.redeye.pupil / 100, darken: S.redeye.darken / 100, catchlight: S.redeye.catchlight });
+
+  // fix the photo's red eyes on a context holding its whole camera frame at w x h
+  function fixEyes(ctx, p, w, h) {
+    const o = eyeOpts();
+    for (const e of p.eyes) {
+      const x = e.x * w, y = e.y * h, r = e.r * w;
+      if (r < 0.75) continue;   // too small to see at this size
+      const R = Math.ceil(r * 1.2 + 3);
+      const x0 = Math.max(0, Math.floor(x - R)), y0 = Math.max(0, Math.floor(y - R));
+      const x1 = Math.min(w, Math.ceil(x + R)), y1 = Math.min(h, Math.ceil(y + R));
+      if (x1 - x0 < 2 || y1 - y0 < 2) continue;
+      const img = ctx.getImageData(x0, y0, x1 - x0, y1 - y0);
+      if (RedEye.fix(img, { x: x - x0, y: y - y0, r, kind: e.kind }, o)) ctx.putImageData(img, x0, y0);
+    }
+  }
+
+  // pixels of the original photo around a point, at full resolution (for checks and clicks)
+  function patchAt(bmp, x, y, R) {
+    const x0 = Math.max(0, Math.floor(x - R)), y0 = Math.max(0, Math.floor(y - R));
+    const pw = Math.max(1, Math.min(bmp.width, Math.ceil(x + R)) - x0), ph = Math.max(1, Math.min(bmp.height, Math.ceil(y + R)) - y0);
+    const c = document.createElement('canvas');
+    c.width = pw; c.height = ph;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bmp, x0, y0, pw, ph, 0, 0, pw, ph);
+    return { img: ctx.getImageData(0, 0, pw, ph), x0, y0 };
+  }
+
+  // Look for red eyes on photo p with the face finder; keeps only eyes with a red pupil in them.
+  // Faces are looked for the way the photo is shown (its rotation), then sideways if none were found.
+  let eyeScans = 0;
+  async function scanPhoto(p) {
+    eyeScans++;
+    syncRedEyeUi();
+    let bmp = null;
+    try {
+      bmp = await createImageBitmap(p.file);
+      const W = bmp.width, H = bmp.height, k = Math.min(1, 2048 / Math.max(W, H));
+      const c = document.createElement('canvas');
+      c.width = Math.round(W * k); c.height = Math.round(H * k);
+      const cctx = c.getContext('2d');
+      cctx.imageSmoothingQuality = 'high';
+      cctx.drawImage(bmp, 0, 0, c.width, c.height);
+      const rot0 = rotOf(p);
+      let found = [];
+      for (const rot of [rot0, (rot0 + 90) % 360, (rot0 + 270) % 360]) {
+        const rc = rotateCanvas(c, rot);
+        const eyes = await EyeFinder.find(rc);
+        // back to fractions of the unrotated frame
+        found = eyes.map((e) => {
+          const [u, v] = unrotFrac(e.x / rc.width, e.y / rc.height, rot);
+          return { x: u, y: v, r: e.r / k / W };
+        });
+        if (found.length) break;
+      }
+      const eyes = [];
+      for (const e of found) {
+        const x = e.x * W, y = e.y * H, r = e.r * W;
+        if (r < 2.5) continue;   // an iris this small has no pupil to see, let alone fix
+        const { img, x0, y0 } = patchAt(bmp, x, y, r * 1.3 + 4);
+        if (RedEye.check(img, { x: x - x0, y: y - y0, r }, 'red')) eyes.push({ ...e, kind: 'red', auto: true });
+      }
+      // hand-made fixes stay
+      p.eyes = (p.eyes || []).filter((e) => !e.auto).concat(eyes);
+      p.eyesScanned = true;
+      return eyes.length;
+    } finally {
+      if (bmp && bmp.close) bmp.close();
+      eyeScans--;
+      if (p === current) { syncRedEyeUi(); schedulePreview(0); }
+      updateTile(p);
+    }
   }
 
   // ---------------- pipeline ----------------
@@ -269,7 +360,7 @@
   }
 
   function needsPixelsFor(p, w, h) {
-    return S.stamp.action !== 'keep' || !Adjust.isNeutral(S.adjust) || rotOf(p) !== 0 ||
+    return S.stamp.action !== 'keep' || !Adjust.isNeutral(S.adjust) || rotOf(p) !== 0 || hasEyes(p) ||
       S.out.crop !== 'none' || (S.out.size !== 'orig' && outputScale(w, h) < 1);
   }
   const needsPixels = () => !!current && needsPixelsFor(current, current.w || 4000, current.h || 3000);
@@ -278,7 +369,8 @@
   // so the preview keeps its last result and redraws just the stamp while you drag it.
   let baseCache = null;   // {key, canvas, removed}
   function baseKey(p, w, h) {
-    return [p.id, w, h, S.stamp.action === 'replace' || S.stamp.action === 'remove', S.out.crop, JSON.stringify(S.adjust)].join('|');
+    return [p.id, w, h, S.stamp.action === 'replace' || S.stamp.action === 'remove', S.out.crop, JSON.stringify(S.adjust),
+      hasEyes(p) ? JSON.stringify([p.eyes, S.redeye.pupil, S.redeye.darken, S.redeye.catchlight]) : ''].join('|');
   }
 
   // Render photo p with current settings. extraScale < 1 renders a smaller preview.
@@ -300,6 +392,8 @@
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(bmp, 0, 0, w, h);
       if (opts.original) return { canvas: rotateCanvas(c, rot), removed: false };
+      // 1b) red eyes, on the full camera frame where their positions were taken
+      if (hasEyes(p)) fixEyes(ctx, p, w, h);
       // 2) take out the old stamp
       if (S.stamp.action === 'replace' || S.stamp.action === 'remove') {
         const img = ctx.getImageData(0, 0, w, h);
@@ -420,6 +514,7 @@
       if (token !== previewToken) return;
       canvas.width = out.width; canvas.height = out.height;
       canvas.getContext('2d').drawImage(out, 0, 0);
+      drawEyeMarks(canvas);
       updateMeta();
     } catch (e) {
       console.error(e);
@@ -468,6 +563,7 @@
     $('#oneClear').hidden = !(p && p.dateOverride != null);
     $('#posClear').hidden = !(p && p.stampPos);
     $('#stRotWrap').hidden = !photos.some((x) => rotOf(x));   // only matters once a photo is rotated
+    syncRedEyeUi();
   }
 
   // ---------------- export ----------------
@@ -481,6 +577,7 @@
   }
 
   async function processForExport(p) {
+    if (S.redeye.auto && !p.eyesScanned) await autoScan(p);
     const bytes = new Uint8Array(await p.file.arrayBuffer());
     const info = Exif.read(bytes);
     const d = newDate(p);
@@ -609,7 +706,7 @@
   }
 
   // ---------------- drag the new stamp on the whole-photo view ----------------
-  const canDragStamp = () => S.stamp.action === 'add' && view === 'fit' && !comparing && current && newDate(current) != null;
+  const canDragStamp = () => !marking && S.stamp.action === 'add' && view === 'fit' && !comparing && current && newDate(current) != null;
 
   // pointer position in pixels of the frame the stamp is drawn on (the camera frame when it turns with the photo)
   function canvasPoint(e) {
@@ -667,6 +764,172 @@
     };
     c.addEventListener('pointerup', end);
     c.addEventListener('pointercancel', end);
+  }
+
+  // ---------------- red eyes by hand ----------------
+  let marking = false, markDrag = null, reMsg = '';
+
+  // point as a fraction (u,v) of the unrotated frame -> fraction (a,b) of the picture rotated by rot
+  function rotFrac(u, v, rot) {
+    if (rot === 90) return [1 - v, u];
+    if (rot === 180) return [1 - u, 1 - v];
+    if (rot === 270) return [v, 1 - u];
+    return [u, v];
+  }
+  // pointer on the whole-photo preview -> fractions of the uncropped camera frame, and frame px per CSS px
+  function previewToFrame(e) {
+    const c = $('#preview'), b = c.getBoundingClientRect(), p = current, rot = rotOf(p);
+    const W = p.w, H = p.h, cr = cropRect(W, H);
+    const [u, v] = unrotFrac((e.clientX - b.left) / b.width, (e.clientY - b.top) / b.height, rot);
+    const shownW = rot === 90 || rot === 270 ? cr.h : cr.w;
+    return { x: (cr.x + u * cr.w) / W, y: (cr.y + v * cr.h) / H, k: shownW / b.width };
+  }
+  // fractions of the camera frame -> pixels of the preview canvas, and canvas px per frame px
+  function frameToPreview(fx, fy) {
+    const c = $('#preview'), p = current, rot = rotOf(p);
+    const W = p.w, H = p.h, cr = cropRect(W, H);
+    const [a, b] = rotFrac((fx * W - cr.x) / cr.w, (fy * H - cr.y) / cr.h, rot);
+    const shownW = rot === 90 || rot === 270 ? cr.h : cr.w;
+    return { x: a * c.width, y: b * c.height, k: c.width / shownW };
+  }
+  const canMark = () => marking && view === 'fit' && !comparing && current && current.w;
+
+  // circles on the preview for the fixed eyes (and the one being drawn)
+  function drawEyeMarks(canvas) {
+    if (!canMark()) return;
+    const ctx = canvas.getContext('2d'), dpr = window.devicePixelRatio || 1;
+    const circle = (fx, fy, fr, dash) => {
+      const q = frameToPreview(fx, fy), r = Math.max(4 * dpr, fr * current.w * q.k * 1.15);
+      ctx.save();
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.setLineDash(dash ? [4 * dpr, 3 * dpr] : []);
+      ctx.strokeStyle = 'rgba(0,0,0,.6)';
+      ctx.beginPath(); ctx.arc(q.x, q.y, r + dpr, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#ffff53';
+      ctx.beginPath(); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    };
+    for (const e of current.eyes || []) circle(e.x, e.y, e.r, false);
+    if (markDrag && markDrag.r) circle(markDrag.x, markDrag.y, markDrag.r, true);
+  }
+
+  function setMarking(on) {
+    marking = !!on && !!current;
+    markDrag = null; reMsg = '';
+    $('#preview').classList.toggle('marking', marking);
+    if (marking && view !== 'fit') $('.seg-btn[data-view=fit]').click();
+    syncRedEyeUi();
+    schedulePreview(0);
+  }
+
+  // a click: undo the eye under it, or find the pupil near it. A drag: a circle around the eye.
+  async function markAt(pt, dragR) {
+    const p = current, W = p.w, H = p.h;
+    reMsg = '';
+    if (!dragR) {
+      const hit = (p.eyes || []).findIndex((e) => Math.hypot((e.x - pt.x) * W, (e.y - pt.y) * H) <= Math.max(e.r * W * 1.2, 8 * pt.k));
+      if (hit >= 0) {
+        p.eyes.splice(hit, 1);
+        if (!p.eyes.length) p.eyes = [];
+        return true;
+      }
+    }
+    const bmp = await bitmapFor(p);
+    const x = pt.x * W, y = pt.y * H;
+    // a click may land a little off the pupil: look within about 22 screen pixels of it
+    const R = dragR ? dragR * W * 1.2 + 4 : Math.max(8, 22 * pt.k);
+    const { img, x0, y0 } = patchAt(bmp, x, y, R + 4);
+    let eye;
+    if (dragR) {
+      const found = RedEye.check(img, { x: x - x0, y: y - y0, r: dragR * W }, 'auto');
+      eye = found && { x: pt.x, y: pt.y, r: dragR, kind: found.kind };
+    } else {
+      const l = RedEye.locate(img, x - x0, y - y0, R, 'auto');
+      eye = l && { x: (x0 + l.x) / W, y: (y0 + l.y) / H, r: l.r / W, kind: l.kind };
+    }
+    if (!eye) {
+      reMsg = dragR ? 'No red or glowing pupil inside that circle.' : 'No red or glowing pupil there. Click its centre, or drag a circle around the eye.';
+      return false;
+    }
+    p.eyes = (p.eyes || []).concat([eye]);
+    return true;
+  }
+
+  function bindEyeMarking() {
+    const c = $('#preview');
+    c.addEventListener('pointerdown', (e) => {
+      if (!canMark() || e.button !== 0) return;
+      e.preventDefault();
+      c.setPointerCapture(e.pointerId);
+      const pt = previewToFrame(e);
+      markDrag = { ...pt, sx: e.clientX, sy: e.clientY, r: 0 };
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!markDrag) return;
+      const d = Math.hypot(e.clientX - markDrag.sx, e.clientY - markDrag.sy);
+      markDrag.r = d > 4 ? (d * markDrag.k) / current.w : 0;
+      schedulePreview(0);
+    });
+    const end = async (e) => {
+      if (!markDrag) return;
+      const m = markDrag;
+      markDrag = null;
+      if (e.type === 'pointercancel') { schedulePreview(0); return; }
+      const p = current;
+      await markAt(m, m.r);
+      if (p !== current) return;
+      updateTile(p);
+      syncRedEyeUi();
+      changed();
+    };
+    c.addEventListener('pointerup', end);
+    c.addEventListener('pointercancel', end);
+  }
+
+  // find red eyes on this photo, or on every selected photo when this one is part of the selection
+  async function findRedEyes() {
+    if (!current) return;
+    const targets = current.selected ? photos.filter((p) => p.selected) : [current];
+    finderError = null; reMsg = '';
+    cancelled = false;
+    const many = targets.length > 1;
+    let fixed = 0;
+    try {
+      for (let i = 0; i < targets.length && !cancelled; i++) {
+        if (many) progress(true, `Looking for red eyes on ${targets[i].name} (${i + 1}/${targets.length})…`, i / targets.length);
+        fixed += await scanPhoto(targets[i]);
+      }
+      if (many) reMsg = `Fixed ${fixed} red eye${fixed === 1 ? '' : 's'} on ${targets.length} photos.`;
+    } catch (e) {
+      finderError = e;
+      console.error(e);
+    } finally {
+      if (many) progress(false);
+      syncRedEyeUi();
+      changed();
+    }
+  }
+
+  function syncRedEyeUi() {
+    const p = current, n = p && p.eyes ? p.eyes.length : 0;
+    $('#reAuto').checked = !!S.redeye.auto;
+    $('#reSize').value = S.redeye.pupil; $('#reSizeOut').textContent = S.redeye.pupil + '%';
+    $('#reDark').value = S.redeye.darken; $('#reDarkOut').textContent = S.redeye.darken + '%';
+    $('#reCatch').checked = !!S.redeye.catchlight;
+    $('#reFind').disabled = !p || eyeScans > 0;
+    $('#reMark').disabled = !p;
+    $('#reMark').setAttribute('aria-pressed', String(marking));
+    $('#reClear').hidden = !n;
+    const h = $('#reHint');
+    h.classList.toggle('warn', !!finderError || /^No /.test(reMsg));
+    h.textContent = finderError ? `The face finder could not start (${finderError.message || finderError}). You can still fix eyes by hand.`
+      : eyeScans && !EyeFinder.ready ? 'Loading the face finder (about 18 MB, only the first time)…'
+      : eyeScans ? 'Looking for faces…'
+      : reMsg ? reMsg
+      : marking ? 'Click a red or glowing pupil to fix it, or drag a circle around the eye. Click a fixed eye to undo it. Esc when done.'
+      : n ? `${n} eye${n === 1 ? '' : 's'} fixed on this photo.`
+      : p && p.eyesScanned ? 'No red eyes found on this photo. Use “Fix by hand” for any the finder missed (or for pets).'
+      : 'Finds the faces on a photo and rebuilds red pupils. Pets’ glowing eyes can be fixed by hand. Everything runs on this computer.';
   }
 
   // ---------------- controls ----------------
@@ -728,6 +991,19 @@
       updateTile(current); syncPhotoUi(); changed();
     });
 
+    // red eye
+    $('#reAuto').addEventListener('change', (e) => { S.redeye.auto = e.target.checked; changed(); autoScan(current); });
+    $('#reFind').addEventListener('click', findRedEyes);
+    $('#reMark').addEventListener('click', () => setMarking(!marking));
+    $('#reClear').addEventListener('click', () => {
+      if (!current) return;
+      current.eyes = []; current.eyesScanned = true; reMsg = '';
+      updateTile(current); changed();
+    });
+    $('#reSize').addEventListener('input', (e) => { S.redeye.pupil = +e.target.value; changed(); });
+    $('#reDark').addEventListener('input', (e) => { S.redeye.darken = +e.target.value; changed(); });
+    $('#reCatch').addEventListener('change', (e) => { S.redeye.catchlight = e.target.checked; changed(); });
+
     // adjustments
     const chips = $('#presets');
     for (const [key, p] of Object.entries(Adjust.PRESETS)) {
@@ -786,6 +1062,7 @@
       syncStampCursor();
       schedulePreview(0);
     }));
+    bindEyeMarking();
     bindStampDrag();
     const cmp = $('#compare');
     const startCmp = () => { if (!comparing) { comparing = true; schedulePreview(0); } };
@@ -802,6 +1079,8 @@
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); if (photos[i - 1]) setCurrent(photos[i - 1]); }
       if (e.key === ' ') { e.preventDefault(); current.selected = !current.selected; updateTile(current); updateButtons(); }
       if (e.key === 'r' || e.key === 'R') { e.preventDefault(); rotate(e.shiftKey ? -90 : 90); }
+      if (e.key === 'e' || e.key === 'E') { e.preventDefault(); setMarking(!marking); }
+      if (e.key === 'Escape' && marking) setMarking(false);
     });
     document.addEventListener('keyup', (e) => { if (e.key === 'c' || e.key === 'C') endCmp(); });
     window.addEventListener('resize', () => schedulePreview(200));
@@ -885,7 +1164,9 @@
   function resetAll() {
     S = defaults();
     try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ }
-    for (const p of photos) { p.rotate = 0; p.dateOverride = null; p.stampPos = null; }
+    for (const p of photos) { p.rotate = 0; p.dateOverride = null; p.stampPos = null; p.eyes = undefined; p.eyesScanned = false; }
+    marking = false; reMsg = ''; finderError = null;
+    $('#preview').classList.remove('marking');
     baseCache = null;
     syncAllUi();
     changed();
@@ -910,5 +1191,5 @@
   }
 
   // exposed for automated tests
-  window.__es70 = { photos, get S() { return S; }, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed, rotate, resetAll };
+  window.__es70 = { photos, get S() { return S; }, addFiles, processForExport, setCurrent, applyPreset, renderBitmap, bitmapFor, changed, rotate, resetAll, scanPhoto, setMarking };
 })();
