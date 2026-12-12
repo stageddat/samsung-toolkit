@@ -149,6 +149,8 @@ summary small { color: var(--muted); font-weight: 400; }
 .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .btn[aria-pressed=true] { background: var(--accent); color: #1a1a00; border-color: var(--accent); }
 #preview.marking { cursor: crosshair; }
+#preview.zoomed { max-width: none; max-height: none; }
+#zoomBtn { min-width: 58px; justify-content: center; font-variant-numeric: tabular-nums; }
 .export {
   position: fixed; right: 0; bottom: 0; width: 330px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
   padding: 12px 14px; background: var(--panel); border-top: 1px solid var(--line); border-left: 1px solid var(--line);
