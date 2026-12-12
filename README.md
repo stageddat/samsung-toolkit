@@ -50,6 +50,13 @@ Everything runs in your browser. Photos never leave your computer.
 - On rotated photos the stamp can turn with the picture, as the camera's own stamp does, or stay upright along the new bottom.
 - Removal rebuilds the background from the surrounding pixels (inpainting).
 
+**Red eye**
+- **Find red eyes**: finds the faces on a photo (also the small ones of a group shot) and fixes every red pupil. Or turn on **Find and fix red eyes on every photo** for whole batches.
+- **Fix by hand** (`E`): click a pupil the finder missed, or drag a circle around it; click a fixed eye to undo it.
+- Rebuilds the pupil the way photo editors do, not with a flat black dot: the red is measured per eye, the pupil's own texture and its catchlight are kept, and the edge blends into the iris. Healthy eyes, including reddish-brown irises, are left alone.
+- Pets: the green, yellow or white glow of animal eyes is repainted as a dark pupil, with a new catchlight (by hand).
+- *Pupil size* and *Darken* sliders, like Lightroom's.
+
 **Adjustments**
 - Presets: *Dark party rescue* (lifts very dark flash-less shots), *Auto levels*, *Vintage*, *Punchy*, *Black & white*.
 - Exposure, brightness, contrast, shadows, saturation, warmth, fade, edge-preserving noise reduction, tone curves.
@@ -61,7 +68,7 @@ Everything runs in your browser. Photos never leave your computer.
 - The original EXIF block is kept, including Samsung's MakerNote, with updated date, dimensions and a regenerated embedded thumbnail.
 
 **Viewer**
-- Before/after compare (hold the button or the `C` key), stamp close-up, keyboard navigation (arrows, space to select, `R` to rotate).
+- Before/after compare (hold the button or the `C` key), stamp close-up, keyboard navigation (arrows, space to select, `R` to rotate, `E` to fix red eyes by hand).
 - Settings are remembered between visits; **Reset all settings** goes back to the defaults.
 - Works offline: once the hosted page has been opened, it keeps working without a connection.
 
@@ -89,9 +96,12 @@ Typical fix for a camera with a wrong clock:
 - `js/stamp.js`: draws the stamp from the glyph bitmaps in `font.js`, scaled from the camera's 4000×3000 frame. Detection looks for the stamp's yellow ink wrapped in its dark olive outline at the known position. Removal masks the whole stamp, then fills it outside-in from real background pixels (a simplified Telea inpaint), so neighbouring letters don't bleed into the fill.
 - `js/adjust.js`: tone adjustments via a lookup table (monotone cubic curves, levels, gamma, contrast, fade), plus saturation, warmth and a cheap bilateral-style denoiser.
 - `font.js`: the stamp font: per-glyph advance widths plus bit-packed fill and outline masks. It was built with `tools/build_font.py`, which averages every occurrence of each character across real stamped photos (using their EXIF date to know which character is where) and drops pieces of neighbouring glyphs.
-- `js/app.js`: the UI and the pipeline: remove the old stamp, crop, adjust, draw the new stamp, rotate. The slow part is cached, so dragging the stamp only redraws the stamp.
+- `js/redeye.js`: the red-eye fix. For each eye it scores how red each pixel is (red against green and blue, with the orange hue of skin and brown irises turned down), picks a threshold for that eye only (Otsu), grows the pupil from its centre with two thresholds, fills the catchlight hole and keeps it round. A pupil whose middle isn't red (a reddish-brown iris around a black pupil) is rejected. The pupil is then rebuilt from its green and blue channels (where the real texture is) and darkened, with a feathered edge; glowing pet eyes are repainted with a gradient, some of the original texture and a new catchlight.
+- `js/eyes.js`: finds the eyes with MediaPipe's face landmarker, whose 478 points include the outline of each iris. The photo is searched whole and then in overlapping tiles, so that the small faces of a group photo are found too; only eyes with a red pupil are fixed.
+- `js/app.js`: the UI and the pipeline: fix red eyes, remove the old stamp, crop, adjust, draw the new stamp, rotate. The slow part is cached, so dragging the stamp only redraws the stamp.
 - `sw.js`: a service worker for offline use. It caches only the app's own files (never photos), fetching fresh copies whenever there is a connection.
 - `vendor/jszip.min.js`: [JSZip](https://stuartk.com/jszip) 3.10.1 for ZIP export.
+- `vendor/mediapipe/`: [MediaPipe Tasks Vision](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) 1.4.0 and its face landmarker model (about 18 MB). It is only downloaded the first time red eyes are looked for, then kept for offline use.
 
 ### Tests
 
@@ -100,9 +110,9 @@ npm test                                     # or: node --test tests/*.test.mjs
 ES70_SAMPLES=/path/to/DCIM npm test          # also checks real photos (read-only)
 ```
 
-They cover the EXIF writer (lossless date rewrite, MPF offsets, thumbnail, screennail) on a synthetic camera-like file, and the stamp geometry (always inside the picture at every size, position, orientation and crop). No dependencies, just Node 18+.
+They cover the EXIF writer (lossless date rewrite, MPF offsets, thumbnail, screennail) on a synthetic camera-like file, the stamp geometry (always inside the picture at every size, position, orientation and crop) and the red-eye fix on synthetic eyes (red gone, catchlight and iris kept, healthy and reddish-brown eyes untouched, pet eyes repainted). No dependencies, just Node 18+.
 
-End-to-end tests drive the real page in a headless Chromium with [Playwright](https://playwright.dev): load a photo, set the date, add and remove the stamp, rotate, save one photo and a ZIP, then check the saved files. They use a synthetic test picture and need Python 3 for the local server.
+End-to-end tests drive the real page in a headless Chromium with [Playwright](https://playwright.dev): load a photo, set the date, add and remove the stamp, rotate, save one photo and a ZIP, find and fix red eyes (automatically and by hand), then check the saved files. They use a synthetic test picture and a public-domain red-eye photo from Wikimedia Commons, and need Python 3 for the local server.
 
 ```sh
 npm ci && npx playwright install chromium    # once
@@ -126,6 +136,7 @@ Then wrap the JSON as `window.STAMP_FONT = {...};` in `font.js`. The script assu
 
 - Stamp geometry was measured on 12M (4000×3000) photos. At other sizes it is scaled proportionally, which may be a few pixels off from where the camera would put it.
 - Stamp removal looks great on plain backgrounds (walls, sky, darkness) and shows a soft patch on faces or detailed textures.
+- Red eye: faces smaller than about 2–3 % of the photo's width are not found automatically (fix those by hand), and pets' eyes are only fixed by hand (the face finder is made for people).
 - JPEG photos only; the camera's `.AVI` videos are not supported.
 - Large batches are processed one by one in the browser; 12M photos take a moment each (about 2 s with heavy adjustments).
 
@@ -133,12 +144,12 @@ Then wrap the JSON as `window.STAMP_FONT = {...};` in `font.js`. The script assu
 
 There is no network access at runtime: no analytics, no uploads, no external requests. Open the browser's network tab and check for yourself.
 
-This is also enforced: the page's Content Security Policy only lets it load its own files and blocks any request to another site, so even a bug could not send a photo anywhere.
+This is also enforced: the page's Content Security Policy only lets it load its own files and blocks any request to another site, so even a bug could not send a photo anywhere. The red-eye face finder runs inside the page too; the policy's only extra (`'wasm-unsafe-eval'`) lets the page compile its own WebAssembly file, nothing more.
 
 ## License
 
 [GNU AGPL-3.0](LICENSE). You can use, study, change and share it; if you distribute it or run a modified version as a service, you must publish your source under the same license.
 
-Bundled: [JSZip](https://github.com/Stuk/jszip) 3.10.1 (MIT or GPLv3), in `vendor/`.
+Bundled, in `vendor/`: [JSZip](https://github.com/Stuk/jszip) 3.10.1 (MIT or GPLv3) and [MediaPipe](https://github.com/google-ai-edge/mediapipe) Tasks Vision 1.4.0 with its face landmarker model (Apache-2.0, see `vendor/mediapipe/LICENSE` and `NOTICE`).
 
 A note on AI-written code: copyright in purely machine-generated material is legally unsettled (in some jurisdictions it may not be protectable at all). The license covers whatever parts of this project are protectable, including the human direction, selection and testing that went into it.

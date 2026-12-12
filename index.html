@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- photos never leave the page: no third-party code and no requests to other sites -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <!-- photos never leave the page: no third-party code and no requests to other sites
+       ('wasm-unsafe-eval' only lets the page compile the face finder's own WebAssembly file, vendor/mediapipe) -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>ES70 Toolkit</title>
   <meta name="description" content="Fix wrong dates, replace burned-in date stamps and rescue dark photos from the Samsung ES70. Runs 100% in your browser.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23121214'/%3E%3Ctext x='16' y='22' font-family='monospace' font-weight='900' font-size='15' text-anchor='middle' fill='%23ffff53' stroke='%233a3a00' stroke-width='1'%3E70%3C/text%3E%3C/svg%3E">
@@ -144,6 +145,22 @@
       </details>
 
       <details open>
+        <summary>Red eye</summary>
+        <label class="check"><input type="checkbox" id="reAuto"> Find and fix red eyes on every photo</label>
+        <div class="field btn-row">
+          <button class="btn ghost small" id="reFind" title="Look for faces and fix their red eyes (this photo, or all selected if it is selected)" disabled>Find red eyes</button>
+          <button class="btn ghost small" id="reMark" aria-pressed="false" title="Click a pupil to fix it, or drag a circle around it (E)" disabled>Fix by hand</button>
+          <button class="btn ghost small" id="reClear" title="Undo the red eye fixes on this photo" hidden>Undo on this photo</button>
+        </div>
+        <div class="field">
+          <label class="slider">Pupil size <output id="reSizeOut">100%</output><input type="range" id="reSize" min="60" max="150" step="5" value="100"></label>
+          <label class="slider">Darken <output id="reDarkOut">50%</output><input type="range" id="reDark" min="0" max="100" step="5" value="50"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="reCatch" checked> Add a catchlight to pet eyes</label>
+        <p class="hint" id="reHint"></p>
+      </details>
+
+      <details open>
         <summary>Adjustments</summary>
         <div class="chips" id="presets"></div>
         <div class="field">
@@ -235,6 +252,8 @@
   <script src="js/exif.js"></script>
   <script src="js/stamp.js"></script>
   <script src="js/adjust.js"></script>
+  <script src="js/redeye.js"></script>
+  <script src="js/eyes.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>
